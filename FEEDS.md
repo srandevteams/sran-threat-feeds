@@ -1,0 +1,116 @@
+# เอกสารสรุปแหล่งข้อมูลตรวจจับภัยคุกคามและข้อมูลประกอบ (SRAN Threat & Security Feeds Reference)
+
+เอกสารฉบับนี้รวบรวมข้อมูลภายนอกทั้งหมด (**ไม่นับรวมข่าวสาร/RSS**) ที่ระบบ **SRAN Security Center** และ **SRAN Endpoint** ใช้ในการตรวจจับภัยคุกคาม วิเคราะห์ช่องโหว่ และระบุตัวตนอุปกรณ์ พร้อมลิงก์ **Mirror กลาง (`srandevteams/sran-threat-feeds`)** และ **แหล่งข้อมูลต้นทาง (Upstream Sources)** ครบทุกรายการ
+
+- **Public Mirror Repository**: <https://github.com/srandevteams/sran-threat-feeds>
+- **Rolling Release (`latest`)**: <https://github.com/srandevteams/sran-threat-feeds/releases/tag/latest>
+- **SHA-256 Manifest**: <https://github.com/srandevteams/sran-threat-feeds/releases/latest/download/manifest.json>
+- **กลไกใน SRAN Security Center (`v3.398.0+`)**: ดึงจาก `srandevteams/sran-threat-feeds` เป็น **Primary** พร้อมตรวจ `SHA-256` จาก `manifest.json` และ **Auto-Fallback** กลับไปต้นทางอัตโนมัติหาก Mirror ไม่พร้อมใช้งาน
+
+---
+
+## 1. ภาพรวมสถาปัตยกรรมการดึงข้อมูล (Mirror + Auto-Fallback)
+
+```mermaid
+flowchart LR
+    UP["Upstream Sources (Phishing.Database / NVD / CISA / FIRST / IEEE / CPS / Tor / AbuseIPDB / FireHOL / GeoLite2)"] -->|"GitHub Actions (2h / 6h / Daily / Monthly)"| GHA["Pre-process + Gzip + SHA-256 manifest.json"]
+    GHA --> REL["github.com/srandevteams/sran-threat-feeds (Release: latest)"]
+    REL -->|"Primary + SHA-256 Verify"| SRAN["SRAN Security Center (FeedMirrorClient)"]
+    REL -->|"Public Open Access"| PUB["บุคคลภายนอก / Community"]
+    UP -.->|"Auto-Fallback (เมื่อ GitHub ล่ม / Hash ไม่ตรง)"| SRAN
+    SRAN --> ZEEK["Zeek Intel (REREAD)"]
+    SRAN --> EP["SRAN Endpoint (mTLS Pack + Policies)"]
+    SRAN --> HUB["Phishing / Threats / Vuln / Inventory Hubs"]
+```
+
+---
+
+## 2. ตารางรวมฟีดทั้งหมดบน `srandevteams/sran-threat-feeds` พร้อมแหล่งต้นทาง
+
+> ฐาน URL ของ Mirror สำหรับทุกไฟล์ด้านล่างคือ:
+> `https://github.com/srandevteams/sran-threat-feeds/releases/latest/download/<ชื่อไฟล์>`
+
+### 2.1 กลุ่มตรวจจับฟิชชิ่ง (Phishing 2-Tier Intelligence) — ซิงค์ทุก 2 ชม. (`sync-fast.yml`)
+
+| ไฟล์บน Mirror | แหล่งข้อมูลต้นทาง (Upstream URL) | License Tier | ข้อมูลล่าสุดบน Mirror | ใช้ตรวจจับที่ไหน |
+| --- | --- | --- | --- | --- |
+| `phishing-domains-tier-a.txt.gz` | [Phishing.Database `phishing-links-ACTIVE.txt`](https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-links-ACTIVE.txt) + [`NEW-today.txt`](https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-links-NEW-today.txt) | `clearly-licensed` (MIT) | **50,000** โดเมน (`529 KB` จากต้นทาง 65.8 MB) | Zeek `phishing-domains.intel` (`Intel::DOMAIN`), `EndpointThreatIoc`, Firewall EDL, SRAN Endpoint 25k Pack |
+| `phishing-urls-tier-b.txt.gz` | แหล่งเดียวกับด้านบน (Pre-split แยก Shared-Host URLs เช่น `sites.google.com/view/...`, `docs.google.com/forms/...`, `onedrive.live.com/...`, `s3.amazonaws.com/...`) | `clearly-licensed` (MIT) | **50,000** URLs (`2.0 MB`) | `phishing_url_iocs`, Zeek `phishing-urls.intel` (`Intel::URL`), URL/.eml Inspector, Firewall URL EDL |
+
+---
+
+### 2.2 กลุ่ม Endpoint IOC & Agentic AI Attack — ซิงค์ทุก 2 ชม. (`sync-fast.yml`)
+
+| ไฟล์บน Mirror | แหล่งข้อมูลต้นทาง (Upstream URL) | License Tier | ข้อมูลล่าสุดบน Mirror | ใช้ตรวจจับที่ไหน |
+| --- | --- | --- | --- | --- |
+| `mhearsh-iocs.csv.gz` | [mhearsh/threat-intel-feed `iocs.csv`](https://raw.githubusercontent.com/mhearsh/threat-intel-feed/main/feeds/generic/csv/iocs.csv) *(รวม OpenPhish, FBI PSA, Spamhaus DROP, Ipsum, ThreatFox, Talos, CrowdStrike ฯลฯ)* | `clearly-licensed` | ~25–380+ IOCs (`< 50 KB`) | `endpoint_threat_iocs`, Endpoint DNS Block, NDR, Phishing Hub (เฉพาะ OpenPhish) |
+| `mhearsh-file-hashes.csv.gz` | [mhearsh/threat-intel-feed `file-hashes.csv`](https://raw.githubusercontent.com/mhearsh/threat-intel-feed/main/feeds/generic/csv/file-hashes.csv) | `clearly-licensed` | SHA-256 Malware Hashes | `endpoint_protection_hashes` (บล็อกไฟล์มัลแวร์บน SRAN Endpoint) |
+| `threatdefence-aad-ip.csv.gz` | [ThreatDefence `aad_ioc_ip.csv`](https://raw.githubusercontent.com/ThreatDefence/agentic-attack-detections/main/deploy/splunk/TA-agentic-attack-detections/lookups/aad_ioc_ip.csv) | `clearly-licensed` (MIT) | **285** IPs (`4.3 KB`) | `endpoint_threat_iocs` (ตรวจจับ Agentic AI Attack C2) |
+| `threatdefence-aad-domain.csv.gz` | [ThreatDefence `aad_ioc_domain.csv`](https://raw.githubusercontent.com/ThreatDefence/agentic-attack-detections/main/deploy/splunk/TA-agentic-attack-detections/lookups/aad_ioc_domain.csv) | `clearly-licensed` (MIT) | **181** โดเมน (`2.5 KB`) | `endpoint_threat_iocs` (ตรวจจับ Agentic AI Attack Domains) |
+| `threatdefence-aad-hash.csv.gz` | [ThreatDefence `aad_ioc_hash.csv`](https://raw.githubusercontent.com/ThreatDefence/agentic-attack-detections/main/deploy/splunk/TA-agentic-attack-detections/lookups/aad_ioc_hash.csv) | `clearly-licensed` (MIT) | **51** hashes (`2.6 KB`) | `endpoint_protection_hashes` |
+
+---
+
+### 2.3 กลุ่ม Network IP Intel & Tor (Zeek Intel) — ซิงค์ทุกวัน 02:30 UTC (`sync-daily.yml`)
+
+| ไฟล์บน Mirror | แหล่งข้อมูลต้นทาง (Upstream URL) | License Tier | ข้อมูลล่าสุดบน Mirror | ใช้ตรวจจับที่ไหน |
+| --- | --- | --- | --- | --- |
+| `abuse-ch-ipblocklist.txt.gz` | [CriticalPathSecurity `abuse-ch-ipblocklist.txt`](https://raw.githubusercontent.com/CriticalPathSecurity/Public-Intelligence-Feeds/master/abuse-ch-ipblocklist.txt) | `clearly-licensed` | **7,980** IPs (`40 KB`) | Zeek `abuse-ch-ipblocklist.intel` (Botnet / C2) |
+| `binarydefense.txt.gz` | [CriticalPathSecurity `binarydefense.txt`](https://raw.githubusercontent.com/CriticalPathSecurity/Public-Intelligence-Feeds/master/binarydefense.txt) | `clearly-licensed` | **858** IPs (`3.8 KB`) | Zeek `binarydefense.intel` (Banlist) |
+| `cps-cobaltstrike-ip.txt.gz` | [CriticalPathSecurity `cps_cobaltstrike_ip.txt`](https://raw.githubusercontent.com/CriticalPathSecurity/Public-Intelligence-Feeds/master/cps_cobaltstrike_ip.txt) | `clearly-licensed` | **113** IPs (`696 B`) | Zeek `cps_cobaltstrike_ip.intel` (Cobalt Strike C2) |
+| `tor-exit.csv.gz` | Tor Onionoo via [burachai-x/tornode-database `latest.exits.csv`](https://raw.githubusercontent.com/burachai-x/tornode-database/main/torlist-db/latest.exits.csv) | `clearly-licensed` | **5,344** rows (`107 KB`) | Zeek `tor-exit.intel` (Inbound จาก Tor Exit Node) |
+| `tor-relay.csv.gz` | Tor Onionoo via [burachai-x/tornode-database `latest.all.csv`](https://raw.githubusercontent.com/burachai-x/tornode-database/main/torlist-db/latest.all.csv) | `clearly-licensed` | **15,376** rows (`379 KB`) | Zeek `tor-relay.intel` (Outbound ไปยัง Tor Guard/Relay) |
+| `abuseipdb-s100-30d.ipv4.gz` | [borestad/blocklist-abuseipdb `abuseipdb-s100-30d.ipv4`](https://raw.githubusercontent.com/borestad/blocklist-abuseipdb/main/abuseipdb-s100-30d.ipv4) | `community-feeds` | **179,662** IPs (`1.1 MB`) | Zeek `abuseipdb.intel` (IP โจมตีความเชื่อมั่น ~100% ใน 30 วัน) |
+| `firehol-level2.netset.gz` | [firehol/blocklist-ipsets `firehol_level2.netset`](https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level2.netset) *(Blocklist.de, DShield, Greensnow)* | `community-feeds` | **18,791** IPs/CIDRs (`79 KB`) | Zeek `firehol-level2.intel` (IP โจมตีใน 48 ชม.) |
+
+---
+
+### 2.4 กลุ่มช่องโหว่ (Vulnerability Intelligence: NVD / KEV / EPSS) — ซิงค์ทุก 6 ชม. (`sync-vuln.yml`)
+
+| ไฟล์บน Mirror | แหล่งข้อมูลต้นทาง (Upstream URL) | License Tier | ข้อมูลล่าสุดบน Mirror | ใช้ตรวจจับที่ไหน |
+| --- | --- | --- | --- | --- |
+| `cisa-kev.json.gz` | [CISA KEV Catalog `known_exploited_vulnerabilities.json`](https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json) | `clearly-licensed` (US Gov Public Domain) | **1,821** CVEs (`211 KB`) | `ServiceVulns`, `EndpointVuln`, `VmFinding` (ติดป้าย KEV / Ransomware KEV) |
+| `first-epss.csv.gz` | [FIRST.org EPSS `epss_scores-current.csv.gz`](https://epss.cyentia.com/epss_scores-current.csv.gz) | `clearly-licensed` (CC0) | **423,978** scores (`2.9 MB`) | `ServiceVulns`, `EndpointVuln`, `VmFinding` (คะแนนความเสี่ยงถูกโจมตีใน 30 วัน) |
+| `nvd-cves-recent.json.gz` | [NIST NVD CVE API 2.0](https://services.nvd.nist.gov/rest/json/cves/2.0) *(ดึงย้อนหลัง 30 วันด้วย `NVD_API_KEY` บน GitHub Secret)* | `clearly-licensed` (US Gov Public Domain) | **31,258** CVEs (`14.1 MB`) | `NvdClient::sync()` (`vuln_cves`) และฐานจับคู่ช่องโหว่ Windows/Services |
+
+---
+
+### 2.5 กลุ่มระบุตัวตนอุปกรณ์และพิกัดเครือข่าย (MAC OUI & GeoIP)
+
+| ไฟล์บน Mirror | แหล่งข้อมูลต้นทาง (Upstream URL) | License Tier | รอบซิงค์ | ข้อมูลล่าสุดบน Mirror | ใช้ทำอะไร |
+| --- | --- | --- | --- | --- | --- |
+| `ieee-oui.tsv.gz` | IEEE Registration Authority: [`oui.csv`](https://standards-oui.ieee.org/oui/oui.csv) (`MA-L`), [`mam.csv`](https://standards-oui.ieee.org/oui28/mam.csv) (`MA-M`), [`oui36.csv`](https://standards-oui.ieee.org/oui36/oui36.csv) (`MA-S`) | `clearly-licensed` (IEEE Public Registry) | เดือนละครั้ง (วันที่ 1, `sync-monthly.yml`) | **54,731** MAC prefixes (`568 KB`) | ระบุยี่ห้ออุปกรณ์จาก MAC Address (Inventory, BYOD, IoT, NAC) |
+| `GeoLite2-Country.mmdb` | MaxMind GeoLite2 via [burachai-x/geolite-database](https://raw.githubusercontent.com/burachai-x/geolite-database/main/v2/GeoLite2-Country.mmdb) | `community-feeds` (CC BY-SA 4.0) | รายวัน (`sync-daily.yml`) | `3.4 MB` | ระบุประเทศของ IP ภายนอก (NDR, Attacks, VPN) |
+| `GeoLite2-City.mmdb` | MaxMind GeoLite2 via [burachai-x/geolite-database](https://raw.githubusercontent.com/burachai-x/geolite-database/main/v2/GeoLite2-City.mmdb) | `community-feeds` (CC BY-SA 4.0) | รายวัน (`sync-daily.yml`) | `50.3 MB` | ระบุเมือง/พิกัด IP |
+| `GeoLite2-ASN.mmdb` | MaxMind GeoLite2 via [burachai-x/geolite-database](https://raw.githubusercontent.com/burachai-x/geolite-database/main/v2/GeoLite2-ASN.mmdb) | `community-feeds` (CC BY-SA 4.0) | รายวัน (`sync-daily.yml`) | `9.0 MB` | ระบุองค์กร/ISP เจ้าของหมายเลข IP (ASN) |
+
+---
+
+## 3. แหล่งข้อมูลที่ยิงตรงไปยังต้นทาง (ไม่ได้ Mirror ใน GitHub Release)
+
+| แหล่งข้อมูล | เหตุผลที่ยิงตรง / ไม่ได้ Mirror | การใช้งานใน SRAN |
+| --- | --- | --- |
+| **OSV.dev API** (`https://api.osv.dev/v1/querybatch`, `/v1/vulns/`) | เป็นการ Query แบบเจาะจงตามรายชื่อและเวอร์ชันแพ็กเกจ Linux ที่ติดตั้งจริงบนเครื่องลูกข่ายแต่ละเครื่อง | สแกนช่องโหว่แพ็กเกจ Linux (`OsvClient` / `VulnScanner`) |
+| **Cloudflare GraphQL & REST v4 API** | เป็นข้อมูล Private Telemetry เฉพาะบัญชีและ Zone ขององค์กร (ต้องใช้ API Token) | ตรวจจับ WAF Events, Traffic Analytics และ Origin Bypass (`cloudflare:sync`) |
+| **Suricata IDS Rules (`suricata.rules`, 48 MB)** | จัดการผ่าน Pipeline ของ Suricata Ruleset / License ของเครื่อง Appliance โดยตรง | ตรวจจับแพ็กเก็ตโจมตีระดับเครือข่าย (`suricata_c1`) |
+| **PhishTank** (`https://data.phishtank.com/data/<app_key>/online-valid.json.gz`) | ปิดอยู่โดยค่าเริ่มต้น — เปิดใช้ได้เองใน `/phishing?tab=feeds` เมื่อใส่ `app_key` หรือ Custom Mirror (ปฏิเสธ `.php_serialized` เสมอ) | เสริมฐานข้อมูลฟิชชิ่ง Tier-A & Tier-B ใน `PhishingFeedService` |
+
+---
+
+## 4. การตั้งค่าตัวแปร `.env` สำหรับ SRAN Security Center (Air-Gap & Integrity)
+
+กำหนดค่าได้ที่ `webapp/config/feed_mirror.php` หรือผ่าน `.env`:
+
+```env
+# เปิด/ปิดการใช้ Mirror กลาง (ค่าเริ่มต้น: true)
+SRAN_FEED_MIRROR_ENABLED=true
+
+# เปลี่ยนเป็น Local Mirror ภายในองค์กรสำหรับระบบ Air-Gap
+SRAN_FEED_MIRROR_BASE=https://github.com/srandevteams/sran-threat-feeds/releases/latest/download
+
+# บังคับตรวจ SHA-256 กับ manifest.json ทุกครั้งก่อนนำไฟล์ไปใช้ (ค่าเริ่มต้น: true)
+SRAN_FEED_MIRROR_VERIFY_SHA256=true
+
+# Auto-Fallback กลับไปยัง URL ต้นทางเดิมอัตโนมัติเมื่อ Mirror ล่มหรือ Hash ไม่ตรง (Air-Gap ตั้งเป็น false)
+SRAN_FEED_MIRROR_FALLBACK=true
+```

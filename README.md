@@ -55,5 +55,5 @@ phishing domains with shared cloud hosting URLs (such as `sites.google.com/view/
 
 ## License & Compliance
 
-See [`NOTICE.md`](NOTICE.md) and [`ATTRIBUTION.md`](ATTRIBUTION.md) for the exact license tier
+See [`FEEDS.md`](FEEDS.md) for the complete Thai/English catalog of all 20 mirrored assets and upstream sources, and see [`NOTICE.md`](NOTICE.md) and [`ATTRIBUTION.md`](ATTRIBUTION.md) for the exact license tier
 and attribution of every upstream dataset. Tooling in this repo is MIT-licensed ([`LICENSE`](LICENSE)).
