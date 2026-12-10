@@ -1,0 +1,29 @@
+name: Sync Monthly Feeds (IEEE MAC OUI)
+
+on:
+  schedule:
+    - cron: "10 2 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-latest
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch and merge IEEE OUI (MA-L / MA-M / MA-S)
+        run: python3 scripts/sync_monthly.py
+      - name: Publish to rolling latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/publish_release.py
