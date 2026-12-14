@@ -27,6 +27,7 @@ from common import (
     save_partial_manifest,
     write_gzip_bytes,
 )
+from sync_brand_lookalikes import OFFICIAL_THAI_BRAND_ROOTS
 
 PHISHING_DB_ACTIVE = "https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-links-ACTIVE.txt"
 PHISHING_DB_NEW_TODAY = "https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-links-NEW-today.txt"
@@ -62,7 +63,7 @@ SAFE_ROOTS = {
     "bangkokbank.com", "krungsri.com", "ttbbank.com", "gsb.or.th", "baac.or.th",
     "bot.or.th", "thailandpost.co.th", "rd.go.th", "go.th", "ac.th", "or.th",
     "ais.th", "ais.co.th", "true.th", "truecorp.co.th", "dtac.co.th", "line.me",
-}
+} | OFFICIAL_THAI_BRAND_ROOTS
 
 SAFE_EXACT_APEXES = {
     "pages.dev", "workers.dev", "firebaseapp.com", "web.app",

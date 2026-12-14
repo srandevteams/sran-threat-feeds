@@ -748,6 +748,55 @@ class SyncBrandLookalikesTest(unittest.TestCase):
             self.assertIn("nvd-cves-recent.json.gz", assets2)
             self.assertEqual(assets2["nvd-cves-recent.json.gz"]["record_count"], 120)
 
+    def test_sync_fast_shares_official_thai_brand_roots_without_shared_hosts(self) -> None:
+        import sync_fast as sf
+
+        for root in sbl.OFFICIAL_THAI_BRAND_ROOTS:
+            self.assertTrue(sf.is_safe_root(root), f"Expected sync_fast SAFE_ROOTS to protect {root}")
+            self.assertTrue(sf.is_safe_root(f"sub.{root}"), f"Expected sync_fast SAFE_ROOTS to protect sub.{root}")
+        for affiliate in (
+            "krungsrisecurities.com",
+            "kasikornline.com",
+            "kasikornasset.com",
+            "scbeasy.com",
+            "truemoney.com",
+            "krungthaixspring.com",
+        ):
+            self.assertTrue(sf.is_safe_root(affiliate))
+        # Shared-hosting attacker subdomains must NOT be protected by SAFE_ROOTS (only exact apexes are)
+        self.assertFalse(sf.is_safe_root("evil-kbank.pages.dev"))
+        self.assertFalse(sf.is_safe_root("evil-kbank.vercel.app"))
+        self.assertFalse(sf.is_safe_root("krungsrisecurities-login.top"))
+
+        # End-to-end offline sync_phishing_db() excludes official Thai affiliates from Tier-A while keeping lookalikes
+        from unittest import mock
+
+        filler = [f"https://phish-sample-{i}.example.top/login" for i in range(520)]
+        sample_feed = "\n".join(
+            [
+                "https://iwealth.krungsrisecurities.com/login",
+                "https://kasikornline.com/verify",
+                "https://krungsrisecurities-login.top/signin",
+                *filler,
+            ]
+        )
+
+        def fake_phish_dl(_url: str, dest: Path, **_kwargs: object) -> Path:
+            dest.write_text(sample_feed, encoding="utf-8")
+            return dest
+
+        with tempfile.TemporaryDirectory(prefix="sran-fast-test-") as td:
+            fast_assets: dict[str, dict[str, object]] = {}
+            with mock.patch.object(sf, "DIST_DIR", Path(td)), mock.patch.object(
+                sf, "ensure_dist", return_value=Path(td)
+            ), mock.patch.object(sf, "download_to_file", side_effect=fake_phish_dl):
+                sf.sync_phishing_db(fast_assets)
+            self.assertIn("phishing-domains-tier-a.txt.gz", fast_assets)
+            tier_a = set(gzip.decompress((Path(td) / "phishing-domains-tier-a.txt.gz").read_bytes()).decode("utf-8").splitlines())
+            self.assertNotIn("iwealth.krungsrisecurities.com", tier_a)
+            self.assertNotIn("kasikornline.com", tier_a)
+            self.assertIn("krungsrisecurities-login.top", tier_a)
+
 
 if __name__ == "__main__":
     unittest.main()

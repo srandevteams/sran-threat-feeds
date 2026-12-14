@@ -126,10 +126,15 @@ STRICT_TOKENS: frozenset[str] = frozenset(
     {"kbank", "kplus", "kbiz", "myais", "trueid", "thaipost"}
 )
 
+# Official first-party Thai brand & affiliate roots (shared with sync_fast.py Tier-A blocklist protection).
+OFFICIAL_THAI_BRAND_ROOTS: frozenset[str] = frozenset(
+    r for b in THAI_BRANDS.values() for r in b["roots"]
+)
+
 # Official first-party, known non-phishing homonyms, shared-cloud, and CDN infrastructure suffixes.
 SAFE_ROOTS: frozenset[str] = frozenset(
     {
-        *[r for b in THAI_BRANDS.values() for r in b["roots"]],
+        *OFFICIAL_THAI_BRAND_ROOTS,
         "baac.or.th",
         "bot.or.th",
         "rd.go.th",
