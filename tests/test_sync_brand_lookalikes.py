@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""Unit tests for Phase 3A Thai Brand Lookalike mirror (100% offline, stdlib unittest)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import gzip
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+
+import common  # noqa: E402
+import publish_release as pr  # noqa: E402
+import sync_brand_lookalikes as sbl  # noqa: E402
+
+
+class SyncBrandLookalikesTest(unittest.TestCase):
+    def test_excludes_official_affiliates_homonyms_substring_collisions_and_shared_hosts(self) -> None:
+        # Official & affiliate Thai roots
+        for safe in (
+            "kasikornbank.com",
+            "online.kasikornbank.com",
+            "kasikornasset.com",
+            "kasikornsecurities.com",
+            "scb.co.th",
+            "api.krungthai.com",
+            "krungthai-axa.co.th",
+            "bualuang.co.th",
+            "sites.google.com",
+            "*.rd.go.th",
+            "thaipost.net",
+            "kbanknow.com",
+            "truemoney.com.kh",
+        ):
+            self.assertTrue(sbl.is_safe_domain(safe), f"Expected safe: {safe}")
+
+        # Boundary & short-token false-positive guards (F2)
+        self.assertFalse(sbl.token_matches_domain("milkbank.com", "kbank"))
+        self.assertFalse(sbl.token_matches_domain("silkbank.org", "kbank"))
+        self.assertFalse(sbl.token_matches_domain("linkplus.io", "kplus"))
+        self.assertFalse(sbl.token_matches_domain("myaistudio.com", "myais"))
+        self.assertFalse(sbl.token_matches_domain("trueidea.net", "trueid"))
+        self.assertFalse(sbl.token_matches_domain("kbank-news.com", "kbank"))  # no lure or risky TLD
+
+        # Genuine brand phishing lures MUST match (including compound full brand names, R2-1)
+        self.assertTrue(sbl.token_matches_domain("kbank-verify-otp.top", "kbank"))
+        self.assertTrue(sbl.token_matches_domain("kbank-login.com", "kbank"))
+        self.assertTrue(sbl.token_matches_domain("kasikornbank-verify.top", "kasikorn"))
+        self.assertTrue(sbl.token_matches_domain("krungthaibank-login.com", "krungthai"))
+        self.assertTrue(sbl.token_matches_domain("truemoneywallet-claim.xyz", "truemoney"))
+        self.assertTrue(sbl.token_matches_domain("scbeasy-confirm.click", "scbeasy"))
+
+    def test_collect_and_emit_byte_deterministic_gzip_and_manifest_sha256(self) -> None:
+        now = dt.datetime(2026, 12, 13, 12, 0, 0, tzinfo=dt.timezone.utc)
+        recent = (now - dt.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S")
+        stale = (now - dt.timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
+
+        def fake_fetcher(token: str) -> list[dict[str, str]]:
+            if token == "kbank":
+                return [
+                    {
+                        "name_value": "kasikornbank.com\n*.kbank.com\nmilkbank.com\nkbank-verify-otp.top\n*.kbank-login-secure.xyz",
+                        "not_before": recent,
+                        "issuer_name": "CN=R11, O=Let's Encrypt",
+                    },
+                    {
+                        "name_value": "old-kbank-stale.top",
+                        "not_before": stale,
+                        "issuer_name": "CN=Old",
+                    },
+                    {
+                        "name_value": "undated-kbank-login.top",
+                        "not_before": "",
+                        "issuer_name": "CN=Undated",
+                    },
+                ]
+            if token == "scbeasy":
+                return [
+                    {
+                        "name_value": "scbeasy.com\nscbeasy-confirm.click\nsites.google.com",
+                        "not_before": recent,
+                        "issuer_name": "CN=ZeroSSL",
+                    }
+                ]
+            return []
+
+        def fake_dns(domain: str) -> bool | None:
+            return True if domain.endswith(".top") else False
+
+        entries, stats = sbl.collect_brand_lookalikes(
+            fetcher=fake_fetcher,
+            dns_resolver=fake_dns,
+            now=now,
+            lookback_days=14,
+            pause_seconds=0.0,
+        )
+        self.assertEqual(stats["tokens_failed"], 0)
+        domains = [e["domain"] for e in entries]
+        self.assertEqual(
+            set(domains),
+            {"kbank-verify-otp.top", "kbank-login-secure.xyz", "scbeasy-confirm.click"},
+        )
+        # Official, substring collision, undated, and stale rows strictly excluded
+        for excluded in ("kasikornbank.com", "kbank.com", "milkbank.com", "scbeasy.com", "sites.google.com", "old-kbank-stale.top", "undated-kbank-login.top"):
+            self.assertNotIn(excluded, domains)
+
+        by_dom = {e["domain"]: e for e in entries}
+        self.assertIs(by_dom["kbank-verify-otp.top"]["has_a"], True)
+        self.assertIs(by_dom["scbeasy-confirm.click"]["has_a"], False)
+        self.assertIsNone(by_dom["kbank-verify-otp.top"]["has_mx"])
+
+        # F3 + F10: Verify fixed `now` prevents test rot AND two runs produce byte-identical gzip + SHA-256!
+        with tempfile.TemporaryDirectory(prefix="sran-brand-test-") as td1, tempfile.TemporaryDirectory(prefix="sran-brand-test2-") as td2:
+            a1: dict[str, dict[str, object]] = {}
+            a2: dict[str, dict[str, object]] = {}
+            ok1 = sbl.sync_thai_brand_lookalikes(a1, dist_dir=Path(td1), fetcher=fake_fetcher, dns_resolver=fake_dns, now=now, pause_seconds=0.0)
+            ok2 = sbl.sync_thai_brand_lookalikes(a2, dist_dir=Path(td2), fetcher=fake_fetcher, dns_resolver=fake_dns, now=now, pause_seconds=0.0)
+            self.assertTrue(ok1)
+            self.assertTrue(ok2)
+
+            gz1 = (Path(td1) / sbl.ASSET_FILENAME).read_bytes()
+            gz2 = (Path(td2) / sbl.ASSET_FILENAME).read_bytes()
+            self.assertEqual(gz1, gz2)
+            self.assertEqual(a1[sbl.ASSET_FILENAME]["sha256"], common.sha256_file(Path(td1) / sbl.ASSET_FILENAME))
+            self.assertEqual(a1[sbl.ASSET_FILENAME]["license_tier"], "community-feeds")
+
+            decoded = json.loads(gzip.decompress(gz1).decode("utf-8"))
+            self.assertEqual(decoded["schema_version"], 1)
+            self.assertTrue(decoded["watch_only"])
+            self.assertEqual(decoded["total"], 3)
+
+    def test_partial_outage_skips_publish_to_preserve_previous_asset(self) -> None:
+        now = dt.datetime(2026, 12, 13, 12, 0, 0, tzinfo=dt.timezone.utc)
+        recent = (now - dt.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
+
+        def failing_fetcher(token: str) -> list[dict[str, str]]:
+            if token == "kbank":
+                return [{"name_value": "kbank-verify.top", "not_before": recent, "issuer_name": "LE"}]
+            raise RuntimeError("crt.sh 503")
+
+        with tempfile.TemporaryDirectory(prefix="sran-brand-fail-") as td:
+            assets: dict[str, dict[str, object]] = {}
+            ok = sbl.sync_thai_brand_lookalikes(assets, dist_dir=Path(td), fetcher=failing_fetcher, dns_resolver=None, now=now, pause_seconds=0.0)
+            self.assertFalse(ok)
+            self.assertEqual(assets, {})
+
+    def test_circuit_breaker_single_brand_failure_idna_punycode_and_ipv6_resolver(self) -> None:
+        now = dt.datetime(2026, 12, 13, 12, 0, 0, tzinfo=dt.timezone.utc)
+        recent = (now - dt.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
+
+        # R2-9: Circuit breaker must stop calling fetcher after MAX_CONSECUTIVE_FAILURES
+        calls = 0
+
+        def always_fail(_token: str) -> list[dict[str, str]]:
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("crt.sh timeout")
+
+        entries, stats = sbl.collect_brand_lookalikes(
+            fetcher=always_fail,
+            dns_resolver=None,
+            now=now,
+            pause_seconds=0.0,
+        )
+        self.assertEqual(entries, [])
+        self.assertEqual(calls, sbl.MAX_CONSECUTIVE_FAILURES)
+        self.assertGreater(len(stats["brands_failed"]), 0)
+        # Circuit breaker skips MUST NOT be counted as budget skips
+        self.assertEqual(stats["tokens_skipped_budget"], 0)
+
+        # R2-9: Even if >=60% of tokens succeed, a single completely failed brand must abort publish
+        def one_brand_fail(token: str) -> list[dict[str, str]]:
+            if token in ("myais", "aisfibre"):
+                raise RuntimeError("ais token 502")
+            if token == "kasikorn":
+                return [{"name_value": "kasikorn-verify.top", "not_before": recent, "issuer_name": "LE"}]
+            return []
+
+        with tempfile.TemporaryDirectory(prefix="sran-brand-onefail-") as td:
+            assets: dict[str, dict[str, object]] = {}
+            ok = sbl.sync_thai_brand_lookalikes(assets, dist_dir=Path(td), fetcher=one_brand_fail, dns_resolver=None, now=now, pause_seconds=0.0)
+            self.assertFalse(ok)
+            self.assertEqual(assets, {})
+
+        # R2-5: Unicode IDN SAN normalizes to punycode and classifies as punycode with unicode_domain (non-TLD label)
+        idn_norm = sbl.normalize_domain("kbank-verify-ไทย.top")
+        self.assertIsNotNone(idn_norm)
+        assert idn_norm is not None
+        self.assertTrue(any(lbl.startswith("xn--") for lbl in idn_norm.split(".")[:-1]))
+        self.assertEqual(sbl.classify_mutation(idn_norm), "punycode")
+        self.assertEqual(sbl.decode_idna_display(idn_norm), "kbank-verify-ไทย.top")
+        # Non-IDN TLD or mid-label xn-- should NOT misclassify as punycode
+        self.assertEqual(sbl.classify_mutation("kbank-login.xn--o3cw4h"), "combosquat")
+
+        # R2-4: default_dns_resolver uses AF_UNSPEC (IPv6 AAAA), returns False on EAI_NONAME, None on transient EAI_AGAIN
+        from unittest import mock
+
+        with mock.patch("socket.getaddrinfo", return_value=[(sbl.socket.AF_INET6, 1, 6, "", ("2001:db8::1", 0, 0, 0))]) as mocked_gai:
+            self.assertIs(sbl.default_dns_resolver("ipv6-only.example"), True)
+            _, kwargs = mocked_gai.call_args
+            self.assertEqual(kwargs.get("family"), sbl.socket.AF_UNSPEC)
+        with mock.patch("socket.getaddrinfo", side_effect=sbl.socket.gaierror(sbl.socket.EAI_NONAME, "nxdomain")):
+            self.assertIs(sbl.default_dns_resolver("missing.example"), False)
+        with mock.patch("socket.getaddrinfo", side_effect=sbl.socket.gaierror(sbl.socket.EAI_AGAIN, "servfail")):
+            self.assertIsNone(sbl.default_dns_resolver("servfail.example"))
+
+        # #2, #3, #4, #5 & #9: End-to-end IDN row, IDNA2008 deviation skip (ß), Katakana/slash & bidi rejection,
+        # empty crt.sh response ValueError, full-outage reason classification, and stderr JSON parsing
+        import contextlib
+        import io
+
+        self.assertIsNone(sbl.normalize_domain("kbank-straße.top"))
+        # Crafted punycode labels with U+2044 (fraction slash), U+30CE (Katakana slash lookalike), and U+2066 (bidi isolate) must be rejected
+        for deceptive in ("kbank\u2044verify.top", "kbank\u30ceverify.top", "kbank\u2066verify.top"):
+            puny = deceptive.encode("idna").decode("ascii")
+            self.assertIsNone(sbl.decode_idna_display(puny), f"Expected deceptive IDN rejected: {deceptive!r}")
+
+        # #6/#3: Empty file from download_to_file must raise ValueError in fetch_crtsh_token
+        def write_empty(_url: str, out_path: Path, **_kwargs: object) -> None:
+            out_path.write_text("", encoding="utf-8")
+
+        with mock.patch.object(sbl, "download_to_file", side_effect=write_empty):
+            with self.assertRaises(ValueError):
+                sbl.fetch_crtsh_token("kbank")
+
+        # #4: Full outage must log reason == 'brands_failed' (NOT 'empty_entries')
+        outage_err = io.StringIO()
+        with tempfile.TemporaryDirectory(prefix="sran-brand-outage-") as td, contextlib.redirect_stderr(outage_err):
+            outage_assets: dict[str, dict[str, object]] = {}
+            ok_outage = sbl.sync_thai_brand_lookalikes(outage_assets, dist_dir=Path(td), fetcher=always_fail, dns_resolver=None, now=now, pause_seconds=0.0)
+            self.assertFalse(ok_outage)
+        outage_events = [json.loads(line) for line in outage_err.getvalue().splitlines() if line.strip()]
+        skip_ev = next((e for e in outage_events if e.get("event") == "publish_skipped"), None)
+        self.assertIsNotNone(skip_ev)
+        assert skip_ev is not None
+        self.assertEqual(skip_ev.get("reason"), "brands_failed")
+
+        def idn_and_err_fetcher(token: str) -> list[dict[str, str]]:
+            if token == "kbank":
+                return [{"name_value": "kbank-verify-ไทย.top", "not_before": recent, "issuer_name": "LE"}]
+            if token == "myais":
+                raise RuntimeError("transient 502")
+            return []
+
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            idn_entries, _ = sbl.collect_brand_lookalikes(fetcher=idn_and_err_fetcher, dns_resolver=None, now=now, pause_seconds=0.0)
+        self.assertEqual(len(idn_entries), 1)
+        self.assertEqual(idn_entries[0]["mutation_kind"], "punycode")
+        self.assertEqual(idn_entries[0].get("unicode_domain"), "kbank-verify-ไทย.top")
+
+        warn_lines = [json.loads(line) for line in stderr_buf.getvalue().splitlines() if line.strip()]
+        self.assertTrue(any(w.get("event") == "crtsh_token_failed" and w.get("token") == "myais" for w in warn_lines))
+
+    def test_tail_token_rotation_budget_skip_counter_and_synced_saas_safe_roots(self) -> None:
+        # Synced SaaS multi-tenant roots must be stripped, while DDNS bare apex is safe and attacker DDNS subdomains stay observable
+        for saas in (
+            "kbank-fake.myshopify.com",
+            "kbank-fake.webflow.io",
+            "kbank-fake.salesforce.com",
+            "kbank-fake.zendesk.com",
+            "kbank-fake.okta.com",
+            "kbank-fake.azurestaticapps.net",
+            "kbank-fake.onrender.com",
+            "duckdns.org",
+        ):
+            self.assertTrue(sbl.is_safe_domain(saas), f"Expected safe root: {saas}")
+        self.assertFalse(sbl.is_safe_domain("kbank-login.duckdns.org"))
+        self.assertEqual(sbl.normalize_domain("kbank-login.duckdns.org"), "kbank-login.duckdns.org")
+
+        # Stateless 6-hour time-slot stride-7 rotation: Round 0 fixed first, tail rotates rapidly across slots
+        brand_count = len(sbl.THAI_BRANDS)
+        t0 = dt.datetime(2026, 12, 13, 0, 0, 0, tzinfo=dt.timezone.utc)
+        t1 = dt.datetime(2026, 12, 13, 6, 0, 0, tzinfo=dt.timezone.utc)
+        t2 = dt.datetime(2026, 12, 13, 12, 0, 0, tzinfo=dt.timezone.utc)
+        sched0 = sbl.build_token_schedule(t0)
+        sched1 = sbl.build_token_schedule(t1)
+        sched2 = sbl.build_token_schedule(t2)
+
+        self.assertEqual(sched0[:brand_count], sched1[:brand_count])
+        self.assertEqual(sched0[:brand_count], sched2[:brand_count])
+        self.assertEqual(set(sched0), set(sched1))
+        self.assertNotEqual(sched0[brand_count:], sched1[brand_count:])
+        # All 20 tail tokens are covered within 3 slots when taking 8 tail tokens/slot
+        covered = set(sched0[brand_count : brand_count + 8]) | set(sched1[brand_count : brand_count + 8]) | set(sched2[brand_count : brand_count + 8])
+        self.assertEqual(covered, set(sched0[brand_count:]))
+
+        # Dynamic fallback promotion: when a primary token fails (myais), its fallback (aisfibre) runs right after Round 0
+        seen_order: list[str] = []
+
+        def ais_primary_fails(token: str) -> list[dict[str, str]]:
+            seen_order.append(token)
+            if token == "myais":
+                raise RuntimeError("transient 502")
+            return []
+
+        sbl.collect_brand_lookalikes(fetcher=ais_primary_fails, dns_resolver=None, now=t1, pause_seconds=0.0)
+        self.assertEqual(seen_order[brand_count], "aisfibre")
+
+        # Slot-invariant deterministic brand attribution + byte-identical gzip across two slots with reversed token order (F2)
+        self.assertLess(sched0.index(("krungthai", "paotang")), sched0.index(("gov_th", "thaigov")))
+        self.assertLess(sched2.index(("gov_th", "thaigov")), sched2.index(("krungthai", "paotang")))
+        recent = (t0 - dt.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
+
+        def overlap_fetcher(token: str) -> list[dict[str, str]]:
+            if token in ("paotang", "thaigov"):
+                return [{"name_value": "paotang-thaigov.top", "not_before": recent, "issuer_name": "LE"}]
+            return []
+
+        with tempfile.TemporaryDirectory(prefix="sran-slot0-") as td0, tempfile.TemporaryDirectory(prefix="sran-slot2-") as td2:
+            a0: dict[str, dict[str, object]] = {}
+            a2: dict[str, dict[str, object]] = {}
+            self.assertTrue(sbl.sync_thai_brand_lookalikes(a0, dist_dir=Path(td0), fetcher=overlap_fetcher, dns_resolver=None, now=t0, pause_seconds=0.0))
+            self.assertTrue(sbl.sync_thai_brand_lookalikes(a2, dist_dir=Path(td2), fetcher=overlap_fetcher, dns_resolver=None, now=t2, pause_seconds=0.0))
+            b0 = (Path(td0) / sbl.ASSET_FILENAME).read_bytes()
+            b2 = (Path(td2) / sbl.ASSET_FILENAME).read_bytes()
+            self.assertEqual(b0, b2)
+            dec0 = json.loads(gzip.decompress(b0).decode("utf-8"))
+            self.assertEqual(dec0["entries"][0]["brand"], "krungthai")
+            self.assertEqual(dec0["tokens_skipped_budget"], 0)
+            self.assertEqual(dec0["failed_tokens"], [])
+            self.assertEqual(dec0["skipped_tokens"], [])
+
+        # Default fetch_crtsh_token passes bounded timeout, retries, deadline & max_bytes to download_to_file
+        from unittest import mock
+        import contextlib
+        import io
+
+        dl_calls: list[dict[str, object]] = []
+
+        def fake_download(_url: str, out_path: Path, **kwargs: object) -> Path:
+            dl_calls.append(dict(kwargs))
+            out_path.write_text("[]", encoding="utf-8")
+            return out_path
+
+        clock_dl = [0.0]
+
+        def step_clock() -> float:
+            val = clock_dl[0]
+            clock_dl[0] += 2.0
+            return val
+
+        stderr_buf = io.StringIO()
+        with mock.patch.object(sbl, "download_to_file", side_effect=fake_download), mock.patch(
+            "sync_brand_lookalikes.time.monotonic", side_effect=step_clock
+        ), contextlib.redirect_stderr(stderr_buf):
+            _, stats = sbl.collect_brand_lookalikes(
+                dns_resolver=None,
+                now=t0,
+                pause_seconds=0.0,
+                total_budget_seconds=10.0,
+            )
+        self.assertGreater(len(dl_calls), 0)
+        self.assertEqual(dl_calls[0]["max_bytes"], sbl.MAX_CRT_RESPONSE_BYTES)
+        self.assertIsNotNone(dl_calls[0]["deadline"])
+        self.assertEqual(dl_calls[0]["retries"], 1)  # rem < 25s caps retries to 1
+        self.assertGreater(stats["tokens_skipped_budget"], 0)
+        self.assertEqual(len(stats["skipped_tokens"]), stats["tokens_skipped_budget"])
+        self.assertEqual(stats["tokens_failed"], stats["tokens_skipped_budget"])
+        events = [json.loads(line) for line in stderr_buf.getvalue().splitlines() if line.strip()]
+        self.assertTrue(any(e.get("event") == "budget_exhausted" for e in events))
+
+        # common.download_to_file enforces streaming max_bytes (plain & gzip), gzip deadline, and Content-Length truncation
+        class ChunkedResp:
+            status = 200
+
+            def __init__(self, chunks: list[bytes], headers: dict[str, str]) -> None:
+                self._chunks = list(chunks)
+                self.headers = headers
+
+            def read1(self, _n: int) -> bytes:
+                return self._chunks.pop(0) if self._chunks else b""
+
+            def __enter__(self) -> ChunkedResp:
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                return None
+
+        gz_huge = gzip.compress(b"a" * 4096)
+        with tempfile.TemporaryDirectory(prefix="sran-dl-cap-") as td:
+            with mock.patch("urllib.request.urlopen", return_value=ChunkedResp([b"x" * 2048], {"Content-Encoding": ""})):
+                with self.assertRaises(ValueError):
+                    common.download_to_file("https://example.test/huge", Path(td) / "out.json", retries=1, max_bytes=1024)
+            with mock.patch("urllib.request.urlopen", return_value=ChunkedResp([gz_huge[:20], gz_huge[20:]], {"Content-Encoding": "gzip"})):
+                with self.assertRaises(ValueError):
+                    common.download_to_file("https://example.test/gz-huge", Path(td) / "gz.json", retries=1, max_bytes=1024)
+            # Slow gzip trickle exceeding deadline raises RuntimeError(TimeoutError) cleanly
+            slow_ticks = [0.0, 0.0, 0.5, 5.0]
+            with mock.patch("urllib.request.urlopen", return_value=ChunkedResp([gz_huge[:10], gz_huge[10:]], {"Content-Encoding": "gzip"})), mock.patch(
+                "common.time.monotonic", side_effect=lambda: slow_ticks.pop(0) if slow_ticks else 10.0
+            ):
+                with self.assertRaises(RuntimeError):
+                    common.download_to_file("https://example.test/gz-slow", Path(td) / "slow.json", retries=1, deadline=1.0)
+            # Truncated uncompressed response vs Content-Length is rejected
+            with mock.patch("urllib.request.urlopen", return_value=ChunkedResp([b"abc"], {"Content-Encoding": "", "Content-Length": "100"})):
+                with self.assertRaises(RuntimeError):
+                    common.download_to_file("https://example.test/trunc", Path(td) / "trunc.txt", retries=1)
+
+        # publish_release.load_existing_manifest: fail-closed on download error, fail-closed on missing manifest in non-empty release (F1),
+        # and automatic recovery from manifest.prev.json / transient retry
+        class FakeGhRes:
+            def __init__(self, rc: int, stdout: str = "", stderr: str = "") -> None:
+                self.returncode = rc
+                self.stdout = stdout
+                self.stderr = stderr
+
+        def fake_gh_download_fail(args: list[str], *, check: bool = True) -> FakeGhRes:
+            if args[:2] == ["release", "view"] and "--json" in args:
+                return FakeGhRes(0, stdout=json.dumps({"assets": [{"name": "manifest.json"}, {"name": "ieee-oui.tsv.gz"}]}))
+            return FakeGhRes(1, stderr="HTTP 502 Bad Gateway")
+
+        with mock.patch.object(pr, "run_gh", side_effect=fake_gh_download_fail), mock.patch("publish_release.time.sleep"):
+            with self.assertRaises(RuntimeError):
+                pr.load_existing_manifest(newly_created=False, retries=2)
+
+        def fake_gh_missing_manifest(args: list[str], *, check: bool = True) -> FakeGhRes:
+            return FakeGhRes(0, stdout=json.dumps({"assets": [{"name": "ieee-oui.tsv.gz"}]}))
+
+        with mock.patch.object(pr, "run_gh", side_effect=fake_gh_missing_manifest):
+            with self.assertRaises(RuntimeError):
+                pr.load_existing_manifest(newly_created=False, retries=2)
+
+        dl_attempts = 0
+
+        def fake_gh_recover_prev(args: list[str], *, check: bool = True) -> FakeGhRes:
+            nonlocal dl_attempts
+            if args[:2] == ["release", "view"] and "--json" in args:
+                return FakeGhRes(0, stdout=json.dumps({"assets": [{"name": "ieee-oui.tsv.gz"}, {"name": "manifest.prev.json"}]}))
+            dl_attempts += 1
+            if dl_attempts == 1:
+                return FakeGhRes(1, stderr="transient 503")
+            out_dir = Path(args[args.index("--dir") + 1])
+            (out_dir / "manifest.prev.json").write_text(json.dumps({"schema_version": 1, "assets": {"ieee-oui.tsv.gz": {"sha256": "abc"}}}), encoding="utf-8")
+            return FakeGhRes(0)
+
+        with mock.patch.object(pr, "run_gh", side_effect=fake_gh_recover_prev), mock.patch("publish_release.time.sleep"):
+            recovered = pr.load_existing_manifest(newly_created=False, retries=2)
+        self.assertEqual(dl_attempts, 2)
+        self.assertIn("ieee-oui.tsv.gz", recovered["assets"])
+
+
+if __name__ == "__main__":
+    unittest.main()

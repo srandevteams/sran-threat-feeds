@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -21,18 +22,25 @@ RELEASE_TITLE = "SRAN Threat & Security Feeds (Rolling Latest)"
 
 
 def run_gh(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    res = subprocess.run(
         ["gh", *args],
         text=True,
         capture_output=True,
-        check=check,
+        check=False,
     )
+    if check and res.returncode != 0:
+        err_msg = (res.stderr or res.stdout or "").strip()
+        if err_msg:
+            print(f"gh {' '.join(args[:3])} stderr: {err_msg[:500]}", file=sys.stderr)
+        raise subprocess.CalledProcessError(res.returncode, res.args, output=res.stdout, stderr=res.stderr)
+    return res
 
 
-def ensure_release_exists() -> None:
+def ensure_release_exists() -> bool:
+    """Ensure the rolling release exists; returns True when newly created, False when already present."""
     res = run_gh(["release", "view", RELEASE_TAG], check=False)
     if res.returncode == 0:
-        return
+        return False
     notes = (
         "Automated rolling release of pre-processed, SHA-256 verified threat intelligence, "
         "2-tier phishing lists, vulnerability catalogs (NVD/KEV/EPSS), IEEE OUI, and GeoLite2 feeds.\n\n"
@@ -40,23 +48,78 @@ def ensure_release_exists() -> None:
     )
     run_gh(["release", "create", RELEASE_TAG, "--title", RELEASE_TITLE, "--notes", notes, "--latest"])
     print(f"Created rolling release tag '{RELEASE_TAG}'.")
+    return True
 
 
-def load_existing_manifest() -> dict[str, Any]:
-    with tempfile.TemporaryDirectory(prefix="sran-manifest-") as td:
-        res = run_gh(
-            ["release", "download", RELEASE_TAG, "--pattern", "manifest.json", "--dir", td],
-            check=False,
-        )
-        mpath = Path(td) / "manifest.json"
-        if res.returncode == 0 and mpath.is_file():
-            try:
-                data = json.loads(mpath.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and isinstance(data.get("assets"), dict):
-                    return data
-            except Exception:  # noqa: BLE001
-                pass
-    return {"schema_version": 1, "assets": {}}
+def release_asset_names() -> set[str]:
+    """Inspect release asset metadata and return the set of currently uploaded asset filenames."""
+    res = run_gh(["release", "view", RELEASE_TAG, "--json", "assets"], check=True)
+    data = json.loads(res.stdout or "{}")
+    assets = data.get("assets")
+    if not isinstance(assets, list):
+        raise RuntimeError("Unexpected `gh release view --json assets` payload")
+    return {str(a["name"]) for a in assets if isinstance(a, dict) and isinstance(a.get("name"), str)}
+
+
+def _download_manifest_asset(asset_name: str, *, retries: int = 3) -> dict[str, Any]:
+    last_err = ""
+    for attempt in range(1, max(1, retries) + 1):
+        with tempfile.TemporaryDirectory(prefix="sran-manifest-") as td:
+            res = run_gh(
+                ["release", "download", RELEASE_TAG, "--pattern", asset_name, "--dir", td],
+                check=False,
+            )
+            mpath = Path(td) / asset_name
+            if res.returncode == 0 and mpath.is_file():
+                try:
+                    data = json.loads(mpath.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and isinstance(data.get("assets"), dict):
+                        return data
+                    last_err = f"{asset_name} missing dict 'assets'"
+                except Exception as exc:  # noqa: BLE001
+                    last_err = f"JSON parse error: {exc}"
+            else:
+                last_err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()[:300]
+        if attempt < retries:
+            time.sleep(min(2 * attempt, 6))
+    raise RuntimeError(f"Refusing to publish: failed to download {asset_name} after {retries} attempts ({last_err})")
+
+
+def load_existing_manifest(*, newly_created: bool = False, retries: int = 3) -> dict[str, Any]:
+    """
+    Download existing manifest.json from the rolling release.
+    Fail-closed: only returns an empty manifest when the release was just created OR has zero assets.
+    If manifest.json is missing on a non-empty release (e.g. interrupted previous upload), recovers from
+    manifest.prev.json if present, otherwise refuses to publish so existing feeds are never wiped.
+    """
+    if newly_created:
+        return {"schema_version": 1, "assets": {}}
+
+    names = release_asset_names()
+    if not names:
+        return {"schema_version": 1, "assets": {}}
+    if "manifest.json" in names:
+        return _download_manifest_asset("manifest.json", retries=retries)
+    if "manifest.prev.json" in names:
+        print("manifest.json missing on non-empty release; recovering from manifest.prev.json...", file=sys.stderr)
+        return _download_manifest_asset("manifest.prev.json", retries=retries)
+    raise RuntimeError(
+        f"Refusing to publish: release '{RELEASE_TAG}' has {len(names)} existing asset(s) but no manifest.json or manifest.prev.json"
+    )
+
+
+def upload_with_retries(files: list[str], *, retries: int = 3) -> None:
+    last_exc: Exception | None = None
+    for attempt in range(1, max(1, retries) + 1):
+        try:
+            run_gh(["release", "upload", RELEASE_TAG, "--clobber", *files])
+            return
+        except subprocess.CalledProcessError as exc:
+            last_exc = exc
+            if attempt < retries:
+                time.sleep(min(2 * attempt, 6))
+    assert last_exc is not None
+    raise last_exc
 
 
 def main() -> int:
@@ -70,9 +133,10 @@ def main() -> int:
         print("Partial manifest has 0 assets; skipping release upload.")
         return 0
 
-    ensure_release_exists()
-    existing = load_existing_manifest()
-    merged_assets: dict[str, dict[str, Any]] = dict(existing.get("assets", {}))
+    newly_created = ensure_release_exists()
+    existing = load_existing_manifest(newly_created=newly_created)
+    existing_assets: dict[str, dict[str, Any]] = dict(existing.get("assets", {}))
+    merged_assets: dict[str, dict[str, Any]] = dict(existing_assets)
     merged_assets.update(new_assets)
 
     merged_manifest = {
@@ -88,11 +152,19 @@ def main() -> int:
     manifest_path = DIST_DIR / "manifest.json"
     manifest_path.write_text(json.dumps(merged_manifest, indent=2, sort_keys=False) + "\n", encoding="utf-8")
 
-    upload_files = [str(DIST_DIR / name) for name in sorted(new_assets.keys()) if (DIST_DIR / name).is_file()]
-    upload_files.append(str(manifest_path))
+    # Stage feed assets (+ backup of previous manifest when non-empty) FIRST, then upload manifest.json last with retries
+    feed_files = [str(DIST_DIR / name) for name in sorted(new_assets.keys()) if (DIST_DIR / name).is_file()]
+    if existing_assets:
+        prev_path = DIST_DIR / "manifest.prev.json"
+        prev_path.write_text(json.dumps(existing, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+        feed_files.append(str(prev_path))
 
-    print(f"Uploading {len(upload_files)} file(s) to release '{RELEASE_TAG}'...")
-    run_gh(["release", "upload", RELEASE_TAG, "--clobber", *upload_files])
+    if feed_files:
+        print(f"Uploading {len(feed_files)} feed/backup file(s) to release '{RELEASE_TAG}'...")
+        upload_with_retries(feed_files)
+
+    print(f"Uploading manifest.json ({len(merged_assets)} assets) to release '{RELEASE_TAG}'...")
+    upload_with_retries([str(manifest_path)])
     print("Release upload completed successfully.")
     return 0
 
