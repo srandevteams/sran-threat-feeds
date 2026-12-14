@@ -40,6 +40,7 @@ echo "$EXPECTED  phishing-domains-tier-a.txt.gz" | sha256sum -c -
 | --- | --- | --- | --- |
 | **Every 2 hours** | `sync-fast.yml` | `phishing-domains-tier-a.txt.gz`, `phishing-urls-tier-b.txt.gz`, `mhearsh-iocs.csv.gz`, `mhearsh-file-hashes.csv.gz`, `threatdefence-aad-{ip,domain,hash}.csv.gz` | `clearly-licensed` |
 | **Every 6 hours** | `sync-vuln.yml` | `cisa-kev.json.gz`, `first-epss.csv.gz`, `nvd-cves-recent.json.gz` | `clearly-licensed` |
+| **Every 6 hours** | `sync-vuln.yml` | `thai-brand-lookalikes.json.gz` (watch-only CT brand lookalikes) | `community-feeds` |
 | **Daily (02:30 UTC)** | `sync-daily.yml` | `abuse-ch-ipblocklist.txt.gz`, `binarydefense.txt.gz`, `cps-cobaltstrike-ip.txt.gz`, `tor-exit.csv.gz`, `tor-relay.csv.gz` | `clearly-licensed` |
 | **Daily (02:30 UTC)** | `sync-daily.yml` | `abuseipdb-s100-30d.ipv4.gz`, `firehol-level2.netset.gz`, `GeoLite2-{Country,City,ASN}.mmdb` | `community-feeds` |
 | **Monthly (1st 02:00 UTC)** | `sync-monthly.yml` | `ieee-oui.tsv.gz` | `clearly-licensed` |
@@ -55,5 +56,5 @@ phishing domains with shared cloud hosting URLs (such as `sites.google.com/view/
 
 ## License & Compliance
 
-See [`FEEDS.md`](FEEDS.md) for the complete Thai/English catalog of all 20 mirrored assets and upstream sources, and see [`NOTICE.md`](NOTICE.md) and [`ATTRIBUTION.md`](ATTRIBUTION.md) for the exact license tier
+See [`FEEDS.md`](FEEDS.md) for the complete Thai/English catalog of all 22 mirrored assets and upstream sources, and see [`NOTICE.md`](NOTICE.md) and [`ATTRIBUTION.md`](ATTRIBUTION.md) for the exact license tier
 and attribution of every upstream dataset. Tooling in this repo is MIT-licensed ([`LICENSE`](LICENSE)).

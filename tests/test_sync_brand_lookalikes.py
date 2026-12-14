@@ -26,9 +26,13 @@ class SyncBrandLookalikesTest(unittest.TestCase):
             "online.kasikornbank.com",
             "kasikornasset.com",
             "kasikornsecurities.com",
+            "kasikornline.com",
+            "kasikornbank.com.vn",
+            "kasikornfactory-equipment.com",
             "scb.co.th",
             "api.krungthai.com",
             "krungthai-axa.co.th",
+            "krungthaixspring.com",
             "bualuang.co.th",
             "sites.google.com",
             "*.rd.go.th",
@@ -548,19 +552,167 @@ class SyncBrandLookalikesTest(unittest.TestCase):
         self.assertIn("::error", mstar.group(1))
         self.assertIn('exit "$rc"', mstar.group(1))
 
-        # Full-budget fetch_crtsh_token passes 35s timeout and 3 retries
+        # Full-budget fetch_ct_token passes 15s/2-retry to ctlogs.dev primary, and falls back to crt.sh (35s/3-retry) on failure
         dl_calls: list[dict[str, object]] = []
 
-        def fake_dl(_url: str, out_path: Path, **kwargs: object) -> Path:
-            dl_calls.append(dict(kwargs))
-            out_path.write_text("[]", encoding="utf-8")
+        def fake_dl(url: str, out_path: Path, **kwargs: object) -> Path:
+            dl_calls.append({"url": url, **kwargs})
+            out_path.write_text('{"rows":[]}' if "ctlogs.dev" in url else "[]", encoding="utf-8")
             return out_path
 
         with mock.patch.object(sbl, "download_to_file", side_effect=fake_dl):
             sbl.collect_brand_lookalikes(dns_resolver=None, now=now, pause_seconds=0.0, total_budget_seconds=660.0)
         self.assertGreater(len(dl_calls), 0)
-        self.assertEqual(dl_calls[0]["timeout"], 35)
-        self.assertEqual(dl_calls[0]["retries"], 3)
+        self.assertIn("ctlogs.dev", str(dl_calls[0]["url"]))
+        self.assertEqual(dl_calls[0]["timeout"], 15)
+        self.assertEqual(dl_calls[0]["retries"], 2)
+
+        # ctlogs.dev row normalization + error/unparseable-schema rejection + 2-strike primary bypass
+        def fake_ctlogs_ok(_url: str, out_path: Path, **_kwargs: object) -> Path:
+            out_path.write_text(
+                json.dumps(
+                    {
+                        "rows": [
+                            {
+                                "domains": ["kbank-verify-otp.top", "www.kbank-verify-otp.top"],
+                                "subject_cn": "kbank-verify-otp.top",
+                                "issuer": "Let's Encrypt",
+                                "not_before": "2026-12-10T00:00:00Z",
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return out_path
+
+        with mock.patch.object(sbl, "download_to_file", side_effect=fake_ctlogs_ok):
+            norm_rows = sbl.fetch_ctlogs_token("kbank")
+        self.assertEqual(len(norm_rows), 1)
+        self.assertIn("kbank-verify-otp.top", norm_rows[0]["name_value"])
+        self.assertEqual(norm_rows[0]["issuer_name"], "Let's Encrypt")
+
+        def fake_ctlogs_err(_url: str, out_path: Path, **_kwargs: object) -> Path:
+            out_path.write_text(json.dumps({"rows": [], "error": "rate_limited"}), encoding="utf-8")
+            return out_path
+
+        with mock.patch.object(sbl, "download_to_file", side_effect=fake_ctlogs_err):
+            with self.assertRaises(ValueError):
+                sbl.fetch_ctlogs_token("kbank")
+
+        def fake_ctlogs_bad_schema(_url: str, out_path: Path, **_kwargs: object) -> Path:
+            out_path.write_text(json.dumps({"rows": [{"renamed_field": "x"}]}), encoding="utf-8")
+            return out_path
+
+        with mock.patch.object(sbl, "download_to_file", side_effect=fake_ctlogs_bad_schema):
+            with self.assertRaises(ValueError):
+                sbl.fetch_ctlogs_token("kbank")
+
+        fallback_calls: list[dict[str, object]] = []
+
+        def fake_primary_fail_fallback_ok(url: str, out_path: Path, **kwargs: object) -> Path:
+            fallback_calls.append({"url": url, **kwargs})
+            if "ctlogs.dev" in url:
+                raise RuntimeError("ctlogs.dev 503")
+            out_path.write_text(json.dumps([{"name_value": "kbank-login.top", "not_before": "2026-12-10T00:00:00"}]), encoding="utf-8")
+            return out_path
+
+        pstate: dict[str, int] = {"consecutive_failures": 0}
+        with mock.patch.object(sbl, "download_to_file", side_effect=fake_primary_fail_fallback_ok):
+            fb_rows = sbl.fetch_ct_token("kbank", timeout=35, retries=3, primary_state=pstate)
+            sbl.fetch_ct_token("kbank", timeout=35, retries=3, primary_state=pstate)
+            # 3rd call must bypass ctlogs.dev completely (2-strike primary breaker)
+            sbl.fetch_ct_token("kbank", timeout=35, retries=3, primary_state=pstate)
+        self.assertEqual(len(fb_rows), 1)
+        ctlogs_attempts = [c for c in fallback_calls if "ctlogs.dev" in str(c["url"])]
+        crtsh_attempts = [c for c in fallback_calls if "crt.sh" in str(c["url"])]
+        self.assertEqual(len(ctlogs_attempts), 2)
+        self.assertEqual(len(crtsh_attempts), 3)
+        self.assertEqual(crtsh_attempts[0]["timeout"], 35)
+        self.assertEqual(crtsh_attempts[0]["retries"], 3)
+
+    def test_sync_vuln_nvd_fail_closed_on_partial_pagination(self) -> None:
+        from unittest import mock
+        import urllib.parse
+        import sync_vuln as sv
+
+        # Page 2 failure after 60 CVEs on page 1 MUST NOT publish a partial NVD asset
+        def fake_nvd_page2_fails(url: str, out_path: Path, **_kwargs: object) -> Path:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            start = int(qs.get("startIndex", ["0"])[0])
+            if start == 0:
+                out_path.write_text(
+                    json.dumps({"totalResults": 120, "vulnerabilities": [{"cve": {"id": f"CVE-2026-{i}"}} for i in range(60)]}),
+                    encoding="utf-8",
+                )
+                return out_path
+            raise RuntimeError("NVD HTTP 503 on page 2")
+
+        with tempfile.TemporaryDirectory(prefix="sran-nvd-partial-") as td:
+            assets: dict[str, dict[str, object]] = {}
+            with mock.patch.object(sv, "DIST_DIR", Path(td)), mock.patch.object(
+                sv, "download_to_file", side_effect=fake_nvd_page2_fails
+            ), mock.patch("sync_vuln.time.sleep"):
+                sv.sync_nvd_recent(assets)
+            self.assertEqual(assets, {})
+            self.assertFalse((Path(td) / "nvd-cves-recent.json.gz").exists())
+
+        # Missing totalResults must fail closed (never treat missing totalResults as 0)
+        def fake_nvd_missing_total(_url: str, out_path: Path, **_kwargs: object) -> Path:
+            out_path.write_text(
+                json.dumps({"vulnerabilities": [{"cve": {"id": f"CVE-2026-{i}"}} for i in range(60)]}),
+                encoding="utf-8",
+            )
+            return out_path
+
+        with tempfile.TemporaryDirectory(prefix="sran-nvd-nototal-") as td:
+            assets_nt: dict[str, dict[str, object]] = {}
+            with mock.patch.object(sv, "DIST_DIR", Path(td)), mock.patch.object(
+                sv, "download_to_file", side_effect=fake_nvd_missing_total
+            ):
+                sv.sync_nvd_recent(assets_nt)
+            self.assertEqual(assets_nt, {})
+
+        # Collapsed totalResults on page 2 (e.g. 5000 -> 0) MUST fail closed (never publish truncated feed)
+        def fake_nvd_collapsed_total(url: str, out_path: Path, **_kwargs: object) -> Path:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            start = int(qs.get("startIndex", ["0"])[0])
+            if start == 0:
+                out_path.write_text(
+                    json.dumps({"totalResults": 5000, "vulnerabilities": [{"cve": {"id": f"CVE-2026-{i}"}} for i in range(60)]}),
+                    encoding="utf-8",
+                )
+            else:
+                out_path.write_text(json.dumps({"totalResults": 0, "vulnerabilities": []}), encoding="utf-8")
+            return out_path
+
+        with tempfile.TemporaryDirectory(prefix="sran-nvd-collapse-") as td:
+            assets_col: dict[str, dict[str, object]] = {}
+            with mock.patch.object(sv, "DIST_DIR", Path(td)), mock.patch.object(
+                sv, "download_to_file", side_effect=fake_nvd_collapsed_total
+            ), mock.patch("sync_vuln.time.sleep"):
+                sv.sync_nvd_recent(assets_col)
+            self.assertEqual(assets_col, {})
+            self.assertFalse((Path(td) / "nvd-cves-recent.json.gz").exists())
+
+        # Complete 2-page fetch using real URL startIndex stages all 120 CVEs cleanly
+        def fake_nvd_complete(url: str, out_path: Path, **_kwargs: object) -> Path:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            start = int(qs.get("startIndex", ["0"])[0])
+            out_path.write_text(
+                json.dumps({"totalResults": 120, "vulnerabilities": [{"cve": {"id": f"CVE-2026-{i}"}} for i in range(start, start + 60)]}),
+                encoding="utf-8",
+            )
+            return out_path
+
+        with tempfile.TemporaryDirectory(prefix="sran-nvd-ok-") as td:
+            assets2: dict[str, dict[str, object]] = {}
+            with mock.patch.object(sv, "DIST_DIR", Path(td)), mock.patch.object(
+                sv, "download_to_file", side_effect=fake_nvd_complete
+            ), mock.patch("sync_vuln.time.sleep"):
+                sv.sync_nvd_recent(assets2)
+            self.assertIn("nvd-cves-recent.json.gz", assets2)
+            self.assertEqual(assets2["nvd-cves-recent.json.gz"]["record_count"], 120)
 
 
 if __name__ == "__main__":

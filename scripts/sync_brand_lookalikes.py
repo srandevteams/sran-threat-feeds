@@ -36,6 +36,7 @@ from common import (
 )
 
 CRT_SH_URL = "https://crt.sh/"
+CTLOGS_DEV_URL = "https://ctlogs.dev/search"
 ASSET_FILENAME = "thai-brand-lookalikes.json.gz"
 MAX_ENTRIES = 5000
 MAX_CRT_RESPONSE_BYTES = 25 * 1024 * 1024
@@ -57,11 +58,14 @@ THAI_BRANDS: dict[str, dict[str, Any]] = {
         "tokens": ["kasikorn", "kbank", "kplus", "kbiz"],
         "roots": [
             "kasikornbank.com",
+            "kasikornbank.com.vn",
             "kbank.com",
             "kasikornbankgroup.com",
             "kasikornasset.com",
             "kasikornsecurities.com",
             "kasikornresearch.com",
+            "kasikornline.com",
+            "kasikornfactory-equipment.com",
             "kbtg.tech",
         ],
     },
@@ -73,7 +77,7 @@ THAI_BRANDS: dict[str, dict[str, Any]] = {
     "krungthai": {
         "label": "Krungthai Bank (KTB / Paotang)",
         "tokens": ["krungthai", "ktbnetbank", "paotang", "tangrat"],
-        "roots": ["krungthai.com", "ktb.co.th", "krungthai-axa.co.th"],
+        "roots": ["krungthai.com", "ktb.co.th", "krungthai-axa.co.th", "krungthaixspring.com"],
     },
     "bangkokbank": {
         "label": "Bangkok Bank (BBL)",
@@ -391,6 +395,109 @@ def fetch_crtsh_token(
         return parsed
 
 
+def fetch_ctlogs_token(
+    token: str,
+    *,
+    timeout: int = 25,
+    retries: int = 2,
+    deadline: float | None = None,
+) -> list[dict[str, Any]]:
+    """Query ctlogs.dev JSON CT search API and normalize rows to canonical crt.sh-compatible dicts."""
+    qs = urllib.parse.urlencode({"q": f"%{token}%", "output": "json"})
+    url = f"{CTLOGS_DEV_URL}?{qs}"
+    with tempfile.TemporaryDirectory(prefix="sran-ctlogs-") as td:
+        out = Path(td) / "ctlogs.json"
+        download_to_file(
+            url,
+            out,
+            timeout=timeout,
+            retries=retries,
+            headers={"Accept": "application/json"},
+            deadline=deadline,
+            max_bytes=MAX_CRT_RESPONSE_BYTES,
+        )
+        if out.stat().st_size > MAX_CRT_RESPONSE_BYTES:
+            raise ValueError(f"ctlogs.dev payload exceeded {MAX_CRT_RESPONSE_BYTES} bytes")
+        raw = out.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw:
+            raise ValueError("ctlogs.dev returned empty response")
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            if parsed.get("error"):
+                raise ValueError(f"ctlogs.dev error response: {str(parsed.get('error'))[:160]}")
+            rows = parsed.get("rows")
+        elif isinstance(parsed, list):
+            rows = parsed
+        else:
+            rows = None
+        if not isinstance(rows, list):
+            raise ValueError("ctlogs.dev JSON missing 'rows' list")
+        normalized: list[dict[str, Any]] = []
+        valid_rows = 0
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            doms = row.get("domains")
+            if isinstance(doms, list) and doms:
+                name_value = "\n".join(str(d) for d in doms if isinstance(d, str) and d.strip())
+            else:
+                name_value = str(row.get("name_value") or row.get("subject_cn") or row.get("common_name") or "")
+            nb_raw = row.get("not_before") or row.get("entry_timestamp")
+            if name_value.strip() and parse_ct_iso(nb_raw) is not None:
+                valid_rows += 1
+            normalized.append(
+                {
+                    "name_value": name_value,
+                    "common_name": str(row.get("subject_cn") or row.get("common_name") or ""),
+                    "not_before": nb_raw,
+                    "issuer_name": str(row.get("issuer") or row.get("issuer_name") or ""),
+                }
+            )
+        if rows and valid_rows == 0:
+            raise ValueError("ctlogs.dev returned non-empty rows with no parseable domain/timestamp")
+        return normalized
+
+
+def fetch_ct_token(
+    token: str,
+    *,
+    timeout: int = 35,
+    retries: int = 3,
+    deadline: float | None = None,
+    primary_state: dict[str, int] | None = None,
+) -> list[dict[str, Any]]:
+    """Query ctlogs.dev first (short per-token deadline + 2-strike bypass) and fall back to crt.sh on failure."""
+    skip_primary = primary_state is not None and primary_state.get("consecutive_failures", 0) >= 2
+    if not skip_primary:
+        primary_timeout = min(timeout, 15)
+        primary_retries = min(retries, 2)
+        primary_deadline = time.monotonic() + 20.0
+        if deadline is not None:
+            primary_deadline = min(deadline, primary_deadline)
+        try:
+            rows = fetch_ctlogs_token(token, timeout=primary_timeout, retries=primary_retries, deadline=primary_deadline)
+            if primary_state is not None:
+                primary_state["consecutive_failures"] = 0
+            return rows
+        except Exception as primary_exc:  # noqa: BLE001
+            if primary_state is not None:
+                primary_state["consecutive_failures"] = primary_state.get("consecutive_failures", 0) + 1
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
+            print(
+                json.dumps(
+                    {
+                        "level": "warn",
+                        "event": "ctlogs_fallback_to_crtsh",
+                        "token": token,
+                        "error": str(primary_exc)[:200],
+                    }
+                ),
+                file=sys.stderr,
+            )
+    return fetch_crtsh_token(token, timeout=timeout, retries=retries, deadline=deadline)
+
+
 def default_dns_resolver(domain: str) -> bool | None:
     # R2-4: Explicitly pass AF_UNSPEC (IPv4 + IPv6); return False only on NXDOMAIN/NODATA, None on transient errors
     nx_codes = {code for name in ("EAI_NONAME", "EAI_NODATA") if (code := getattr(socket, name, None)) is not None}
@@ -430,7 +537,7 @@ def build_token_schedule(ref_now: dt.datetime) -> list[tuple[str, str]]:
 
 def collect_brand_lookalikes(
     *,
-    fetcher: Callable[[str], list[dict[str, Any]]] = fetch_crtsh_token,
+    fetcher: Callable[[str], list[dict[str, Any]]] = fetch_ct_token,
     dns_resolver: Callable[[str], bool | None] | None = default_dns_resolver,
     now: dt.datetime | None = None,
     lookback_days: int | None = None,
@@ -456,6 +563,7 @@ def collect_brand_lookalikes(
     consecutive_failures = 0
     aborted = False
     budget_exhausted = False
+    primary_state: dict[str, int] = {"consecutive_failures": 0}
 
     brand_keys = list(THAI_BRANDS.keys())
     brand_rank = {bk: idx for idx, bk in enumerate(brand_keys)}
@@ -486,7 +594,12 @@ def collect_brand_lookalikes(
             return
 
         try:
-            if fetcher is fetch_crtsh_token:
+            if fetcher is fetch_ct_token:
+                rem = deadline - time.monotonic()
+                rem_timeout = max(5, min(35, int(rem)))
+                rem_retries = 1 if rem < 40.0 else (2 if rem < 80.0 else 3)
+                rows = fetch_ct_token(token, timeout=rem_timeout, retries=rem_retries, deadline=deadline, primary_state=primary_state)
+            elif fetcher is fetch_crtsh_token:
                 rem = deadline - time.monotonic()
                 rem_timeout = max(5, min(35, int(rem)))
                 rem_retries = 1 if rem < 40.0 else (2 if rem < 80.0 else 3)
@@ -629,7 +742,7 @@ def sync_thai_brand_lookalikes(
     assets: dict[str, dict[str, Any]],
     *,
     dist_dir: Path | None = None,
-    fetcher: Callable[[str], list[dict[str, Any]]] = fetch_crtsh_token,
+    fetcher: Callable[[str], list[dict[str, Any]]] = fetch_ct_token,
     dns_resolver: Callable[[str], bool | None] | None = default_dns_resolver,
     now: dt.datetime | None = None,
     pause_seconds: float = 2.0,
@@ -705,7 +818,7 @@ def sync_thai_brand_lookalikes(
         assets,
         filename=ASSET_FILENAME,
         path=dest,
-        source_url="https://crt.sh/",
+        source_url=CTLOGS_DEV_URL,
         license_tier="community-feeds",
         record_count=len(entries),
         category="phishing",

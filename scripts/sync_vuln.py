@@ -101,13 +101,19 @@ def sync_nvd_recent(assets: dict[str, dict[str, Any]]) -> None:
     headers = {"apiKey": api_key} if api_key else {}
     pause = 0.8 if api_key else 6.5
     results_per_page = 2000
+    max_nvd_cves = 100000
+    nvd_deadline = time.monotonic() + 600.0
     start_index = 0
+    max_total = 0
+    last_total: int | None = None
     all_vulns: list[dict[str, Any]] = []
 
     with tempfile.TemporaryDirectory(prefix="sran-nvd-") as td:
         page_path = Path(td) / "page.json"
         try:
             while True:
+                if time.monotonic() >= nvd_deadline:
+                    raise TimeoutError(f"NVD pagination exceeded 600s deadline at startIndex={start_index}")
                 qs = urllib.parse.urlencode(
                     {
                         "lastModStartDate": since.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
@@ -116,24 +122,42 @@ def sync_nvd_recent(assets: dict[str, dict[str, Any]]) -> None:
                         "startIndex": start_index,
                     }
                 )
-                download_to_file(f"{NVD_URL}?{qs}", page_path, timeout=90, retries=3, headers=headers)
+                download_to_file(
+                    f"{NVD_URL}?{qs}",
+                    page_path,
+                    timeout=90,
+                    retries=3,
+                    headers=headers,
+                    deadline=nvd_deadline,
+                )
                 payload = json.loads(page_path.read_text(encoding="utf-8"))
-                batch = payload.get("vulnerabilities", [])
+                batch = payload.get("vulnerabilities")
                 if not isinstance(batch, list):
-                    break
+                    raise ValueError(f"NVD API returned non-list vulnerabilities at startIndex={start_index}")
+                raw_total = payload.get("totalResults")
+                if not isinstance(raw_total, int) or isinstance(raw_total, bool) or raw_total < len(batch):
+                    raise ValueError(f"NVD API returned invalid totalResults={raw_total!r} at startIndex={start_index}")
+                max_total = max(max_total, raw_total)
+                allowed_drift = max(50, max_total // 100)
+                if max_total - raw_total > allowed_drift:
+                    raise ValueError(f"NVD totalResults collapsed {max_total} -> {raw_total} at startIndex={start_index}")
+                last_total = raw_total
                 all_vulns.extend(batch)
-                total = int(payload.get("totalResults", 0))
                 start_index += len(batch)
-                if not batch or start_index >= total or start_index >= 40000:
+                if start_index >= last_total:
                     break
+                if not batch:
+                    raise RuntimeError(f"NVD pagination stalled at startIndex={start_index} of total={last_total}")
+                if start_index >= max_nvd_cves:
+                    raise RuntimeError(f"NVD pagination hit {max_nvd_cves} safety cap (startIndex={start_index} < total={last_total})")
                 time.sleep(pause)
         except Exception as exc:  # noqa: BLE001
-            print(f"  [warn] nvd-cves-recent.json.gz failed at startIndex={start_index}: {exc}")
-            if len(all_vulns) < 50:
-                return
+            print(f"::warning title=NVD Sync::nvd-cves-recent.json.gz skipped at startIndex={start_index} (preserving previous asset): {exc}")
+            return
 
-    if len(all_vulns) < 50:
-        print(f"  [skip] nvd-cves-recent.json.gz: only {len(all_vulns)} CVEs")
+    min_acceptable = max_total - max(50, max_total // 100)
+    if last_total is None or start_index < last_total or len(all_vulns) < max(50, min_acceptable):
+        print(f"::warning title=NVD Sync::nvd-cves-recent.json.gz skipped — incomplete or too few CVEs ({len(all_vulns)}/{max_total})")
         return
 
     out = {

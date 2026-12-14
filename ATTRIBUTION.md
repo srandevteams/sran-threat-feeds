@@ -8,3 +8,4 @@
 - **Tor Metrics**: Relay and exit node lists derived from Tor Project Onionoo public metrics data, <https://metrics.torproject.org/>.
 - **Phishing.Database**: Active phishing links and domains provided under the MIT License by <https://github.com/Phishing-Database/Phishing.Database>.
 - **ThreatDefence**: Agentic AI Attack Detections provided under the MIT License by <https://github.com/ThreatDefence/agentic-attack-detections>.
+- **Certificate Transparency (`ctlogs.dev` / `crt.sh`)**: Public TLS certificate metadata derived from RFC 6962 Certificate Transparency logs via <https://ctlogs.dev/> (primary) and <https://crt.sh/> (fallback).
