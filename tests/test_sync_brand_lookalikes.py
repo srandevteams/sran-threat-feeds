@@ -632,6 +632,8 @@ class SyncBrandLookalikesTest(unittest.TestCase):
         self.assertEqual(crtsh_attempts[0]["retries"], 3)
 
     def test_sync_vuln_nvd_fail_closed_on_partial_pagination(self) -> None:
+        import contextlib
+        import io
         from unittest import mock
         import urllib.parse
         import sync_vuln as sv
@@ -648,7 +650,8 @@ class SyncBrandLookalikesTest(unittest.TestCase):
                 return out_path
             raise RuntimeError("NVD HTTP 503 on page 2")
 
-        with tempfile.TemporaryDirectory(prefix="sran-nvd-partial-") as td:
+        out_buf = io.StringIO()
+        with tempfile.TemporaryDirectory(prefix="sran-nvd-partial-") as td, contextlib.redirect_stdout(out_buf):
             assets: dict[str, dict[str, object]] = {}
             with mock.patch.object(sv, "DIST_DIR", Path(td)), mock.patch.object(
                 sv, "download_to_file", side_effect=fake_nvd_page2_fails
@@ -656,6 +659,7 @@ class SyncBrandLookalikesTest(unittest.TestCase):
                 sv.sync_nvd_recent(assets)
             self.assertEqual(assets, {})
             self.assertFalse((Path(td) / "nvd-cves-recent.json.gz").exists())
+        self.assertIn("::warning title=NVD Sync::", out_buf.getvalue())
 
         # Missing totalResults must fail closed (never treat missing totalResults as 0)
         def fake_nvd_missing_total(_url: str, out_path: Path, **_kwargs: object) -> Path:
@@ -665,13 +669,15 @@ class SyncBrandLookalikesTest(unittest.TestCase):
             )
             return out_path
 
-        with tempfile.TemporaryDirectory(prefix="sran-nvd-nototal-") as td:
+        out_buf2 = io.StringIO()
+        with tempfile.TemporaryDirectory(prefix="sran-nvd-nototal-") as td, contextlib.redirect_stdout(out_buf2):
             assets_nt: dict[str, dict[str, object]] = {}
             with mock.patch.object(sv, "DIST_DIR", Path(td)), mock.patch.object(
                 sv, "download_to_file", side_effect=fake_nvd_missing_total
             ):
                 sv.sync_nvd_recent(assets_nt)
             self.assertEqual(assets_nt, {})
+        self.assertIn("::warning title=NVD Sync::", out_buf2.getvalue())
 
         # Collapsed totalResults on page 2 (e.g. 5000 -> 0) MUST fail closed (never publish truncated feed)
         def fake_nvd_collapsed_total(url: str, out_path: Path, **_kwargs: object) -> Path:
@@ -686,7 +692,8 @@ class SyncBrandLookalikesTest(unittest.TestCase):
                 out_path.write_text(json.dumps({"totalResults": 0, "vulnerabilities": []}), encoding="utf-8")
             return out_path
 
-        with tempfile.TemporaryDirectory(prefix="sran-nvd-collapse-") as td:
+        out_buf3 = io.StringIO()
+        with tempfile.TemporaryDirectory(prefix="sran-nvd-collapse-") as td, contextlib.redirect_stdout(out_buf3):
             assets_col: dict[str, dict[str, object]] = {}
             with mock.patch.object(sv, "DIST_DIR", Path(td)), mock.patch.object(
                 sv, "download_to_file", side_effect=fake_nvd_collapsed_total
@@ -694,6 +701,7 @@ class SyncBrandLookalikesTest(unittest.TestCase):
                 sv.sync_nvd_recent(assets_col)
             self.assertEqual(assets_col, {})
             self.assertFalse((Path(td) / "nvd-cves-recent.json.gz").exists())
+        self.assertIn("totalResults collapsed", out_buf3.getvalue())
 
         # Complete 2-page fetch using real URL startIndex stages all 120 CVEs cleanly
         def fake_nvd_complete(url: str, out_path: Path, **_kwargs: object) -> Path:
