@@ -45,6 +45,10 @@ jobs:
               echo "staged=false" >> "$GITHUB_OUTPUT"
               echo "::notice title=Thai Brand Lookalikes Sync::sync_brand_lookalikes skipped publish (upstream crt.sh degraded; previous rolling asset preserved)."
               ;;
+            76)
+              echo "staged=false" >> "$GITHUB_OUTPUT"
+              echo "::warning title=Thai Brand Lookalikes Sync::0 entries matched the lookback/filters (previous rolling asset preserved — inspect publish_skipped JSON log for token counts or schema changes)."
+              ;;
             *)
               echo "staged=false" >> "$GITHUB_OUTPUT"
               echo "::error title=Thai Brand Lookalikes Sync::sync_brand_lookalikes crashed unexpectedly (exit $rc)."

@@ -8,6 +8,7 @@ on:
       - "scripts/publish_release.py"
       - "scripts/common.py"
       - "tests/test_sync_brand_lookalikes.py"
+      - ".github/workflows/sync-vuln.yml"
       - ".github/workflows/test-brand-lookalikes.yml"
   pull_request:
     paths:
@@ -15,6 +16,7 @@ on:
       - "scripts/publish_release.py"
       - "scripts/common.py"
       - "tests/test_sync_brand_lookalikes.py"
+      - ".github/workflows/sync-vuln.yml"
       - ".github/workflows/test-brand-lookalikes.yml"
 
 permissions:

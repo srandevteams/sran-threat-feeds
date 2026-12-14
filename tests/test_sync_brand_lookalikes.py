@@ -57,7 +57,7 @@ class SyncBrandLookalikesTest(unittest.TestCase):
     def test_collect_and_emit_byte_deterministic_gzip_and_manifest_sha256(self) -> None:
         now = dt.datetime(2026, 12, 13, 12, 0, 0, tzinfo=dt.timezone.utc)
         recent = (now - dt.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S")
-        stale = (now - dt.timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
+        stale = (now - dt.timedelta(days=45)).strftime("%Y-%m-%dT%H:%M:%S")
 
         def fake_fetcher(token: str) -> list[dict[str, str]]:
             if token == "kbank":
@@ -478,11 +478,34 @@ class SyncBrandLookalikesTest(unittest.TestCase):
         self.assertEqual(stats["tokens_ok"], 0)
         self.assertGreater(len(stats["brands_failed"]), 0)
 
-        # main() returns 0 when staged and EXIT_SKIPPED (75) when skipped (distinct from crash exit 1)
+        # Default lookback window is 30 days
+        with mock.patch.dict("os.environ", {}, clear=False):
+            import os as _os
+
+            _os.environ.pop("BRAND_CT_LOOKBACK_DAYS", None)
+            self.assertEqual(sbl.resolve_lookback_days(), 30)
+
+        # main() returns literal 0 when staged, 75 when crt.sh degraded, and 76 when empty_entries
+        def fake_skip_outage(_assets: dict[str, object], *, result_out: dict[str, object] | None = None) -> bool:
+            if result_out is not None:
+                result_out["skip_reason"] = "brands_failed"
+            return False
+
+        def fake_skip_empty(_assets: dict[str, object], *, result_out: dict[str, object] | None = None) -> bool:
+            if result_out is not None:
+                result_out["skip_reason"] = "empty_entries"
+            return False
+
         with mock.patch.object(sbl, "ensure_dist"), mock.patch.object(sbl, "save_partial_manifest") as mock_save, mock.patch.object(
-            sbl, "sync_thai_brand_lookalikes", return_value=False
+            sbl, "sync_thai_brand_lookalikes", side_effect=fake_skip_outage
         ):
-            self.assertEqual(sbl.main(), sbl.EXIT_SKIPPED)
+            self.assertEqual(sbl.main(), 75)
+            mock_save.assert_not_called()
+
+        with mock.patch.object(sbl, "ensure_dist"), mock.patch.object(sbl, "save_partial_manifest") as mock_save, mock.patch.object(
+            sbl, "sync_thai_brand_lookalikes", side_effect=fake_skip_empty
+        ):
+            self.assertEqual(sbl.main(), 76)
             mock_save.assert_not_called()
 
         with mock.patch.object(sbl, "ensure_dist"), mock.patch.object(sbl, "save_partial_manifest") as mock_save, mock.patch.object(
@@ -490,6 +513,40 @@ class SyncBrandLookalikesTest(unittest.TestCase):
         ):
             self.assertEqual(sbl.main(), 0)
             mock_save.assert_called_once()
+
+        # Real sync_thai_brand_lookalikes() populates result_out["skip_reason"] for both empty_entries and brands_failed
+        with tempfile.TemporaryDirectory(prefix="sran-empty-out-") as td:
+            out_empty: dict[str, object] = {}
+            ok_empty = sbl.sync_thai_brand_lookalikes(
+                {}, dist_dir=Path(td), fetcher=lambda _t: [], dns_resolver=None, now=now, pause_seconds=0.0, result_out=out_empty
+            )
+            self.assertFalse(ok_empty)
+            self.assertEqual(out_empty.get("skip_reason"), "empty_entries")
+
+            out_fail: dict[str, object] = {}
+            ok_fail = sbl.sync_thai_brand_lookalikes(
+                {}, dist_dir=Path(td), fetcher=always_502, dns_resolver=None, now=now, pause_seconds=0.0, result_out=out_fail
+            )
+            self.assertFalse(ok_fail)
+            self.assertEqual(out_fail.get("skip_reason"), "brands_failed")
+
+        # Workflow contract: sync-vuln.yml branches cleanly on 75), 76), and *)
+        import re as _re
+
+        wf_text = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "sync-vuln.yml").read_text(encoding="utf-8")
+        m75 = _re.search(r"75\)(.*?);;", wf_text, _re.DOTALL)
+        m76 = _re.search(r"76\)(.*?);;", wf_text, _re.DOTALL)
+        mstar = _re.search(r"\*\)(.*?);;", wf_text, _re.DOTALL)
+        self.assertIsNotNone(m75)
+        self.assertIsNotNone(m76)
+        self.assertIsNotNone(mstar)
+        assert m75 and m76 and mstar
+        self.assertIn("staged=false", m75.group(1))
+        self.assertIn("::notice", m75.group(1))
+        self.assertIn("staged=false", m76.group(1))
+        self.assertIn("::warning", m76.group(1))
+        self.assertIn("::error", mstar.group(1))
+        self.assertIn('exit "$rc"', mstar.group(1))
 
         # Full-budget fetch_crtsh_token passes 35s timeout and 3 retries
         dl_calls: list[dict[str, object]] = []

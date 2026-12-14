@@ -44,6 +44,7 @@ DEFAULT_DNS_BUDGET_SECONDS = 45.0
 MAX_CONSECUTIVE_FAILURES = 5
 MIN_TOKEN_SUCCESS_RATIO = 0.6
 EXIT_SKIPPED = 75  # EX_TEMPFAIL: intentional non-fatal skip when crt.sh is degraded
+EXIT_EMPTY = 76  # crt.sh healthy but 0 entries matched lookback/filters (preserve previous asset, warn)
 
 DOMAIN_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
@@ -229,11 +230,11 @@ LURE_RE = re.compile(
 
 
 def resolve_lookback_days() -> int:
-    raw = os.environ.get("BRAND_CT_LOOKBACK_DAYS", "14").strip()
+    raw = os.environ.get("BRAND_CT_LOOKBACK_DAYS", "30").strip()
     try:
         return max(1, min(60, int(raw)))
     except ValueError:
-        return 14
+        return 30
 
 
 # Dynamic DNS roots where the bare apex itself is safe, but attacker-registered subdomains
@@ -633,6 +634,7 @@ def sync_thai_brand_lookalikes(
     now: dt.datetime | None = None,
     pause_seconds: float = 2.0,
     total_budget_seconds: float = DEFAULT_TOTAL_BUDGET_SECONDS,
+    result_out: dict[str, Any] | None = None,
 ) -> bool:
     target_dist = (dist_dir or DIST_DIR).resolve()
     target_dist.mkdir(parents=True, exist_ok=True)
@@ -676,6 +678,8 @@ def sync_thai_brand_lookalikes(
             ),
             file=sys.stderr,
         )
+        if result_out is not None:
+            result_out["skip_reason"] = reason
         return False
 
     # F10: Byte-deterministic payload (no volatile wall-clock generated_at; manifest.json carries updated_at)
@@ -713,11 +717,14 @@ def main() -> int:
     print("=== sync_brand_lookalikes: Public Thai Brand CT Lookalikes (watch-only) ===")
     ensure_dist()
     assets: dict[str, dict[str, Any]] = {}
-    ok = sync_thai_brand_lookalikes(assets)
+    outcome: dict[str, Any] = {}
+    ok = sync_thai_brand_lookalikes(assets, result_out=outcome)
     if ok:
         save_partial_manifest(assets, "sync-brand-lookalikes")
     print(f"Completed sync_brand_lookalikes: {len(assets)} asset(s) staged.")
-    return 0 if ok else EXIT_SKIPPED
+    if ok:
+        return 0
+    return EXIT_EMPTY if outcome.get("skip_reason") == "empty_entries" else EXIT_SKIPPED
 
 
 if __name__ == "__main__":
