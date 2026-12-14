@@ -87,7 +87,7 @@ THAI_BRANDS: dict[str, dict[str, Any]] = {
     "krungsri": {
         "label": "Bank of Ayudhya (Krungsri)",
         "tokens": ["krungsri", "kma-krungsri"],
-        "roots": ["krungsri.com", "krungsricard.com", "krungsriasset.com"],
+        "roots": ["krungsri.com", "krungsricard.com", "krungsriasset.com", "krungsrisecurities.com"],
     },
     "ttb": {
         "label": "TMBThanachart Bank (ttb)",

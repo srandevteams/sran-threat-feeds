@@ -33,6 +33,7 @@ class SyncBrandLookalikesTest(unittest.TestCase):
             "api.krungthai.com",
             "krungthai-axa.co.th",
             "krungthaixspring.com",
+            "krungsrisecurities.com",
             "bualuang.co.th",
             "sites.google.com",
             "*.rd.go.th",
@@ -660,6 +661,8 @@ class SyncBrandLookalikesTest(unittest.TestCase):
             self.assertEqual(assets, {})
             self.assertFalse((Path(td) / "nvd-cves-recent.json.gz").exists())
         self.assertIn("::warning title=NVD Sync::", out_buf.getvalue())
+        self.assertIn("startIndex=60", out_buf.getvalue())
+        self.assertIn("NVD HTTP 503 on page 2", out_buf.getvalue())
 
         # Missing totalResults must fail closed (never treat missing totalResults as 0)
         def fake_nvd_missing_total(_url: str, out_path: Path, **_kwargs: object) -> Path:
@@ -677,7 +680,9 @@ class SyncBrandLookalikesTest(unittest.TestCase):
             ):
                 sv.sync_nvd_recent(assets_nt)
             self.assertEqual(assets_nt, {})
+            self.assertFalse((Path(td) / "nvd-cves-recent.json.gz").exists())
         self.assertIn("::warning title=NVD Sync::", out_buf2.getvalue())
+        self.assertIn("invalid totalResults=None", out_buf2.getvalue())
 
         # Collapsed totalResults on page 2 (e.g. 5000 -> 0) MUST fail closed (never publish truncated feed)
         def fake_nvd_collapsed_total(url: str, out_path: Path, **_kwargs: object) -> Path:
@@ -701,7 +706,28 @@ class SyncBrandLookalikesTest(unittest.TestCase):
                 sv.sync_nvd_recent(assets_col)
             self.assertEqual(assets_col, {})
             self.assertFalse((Path(td) / "nvd-cves-recent.json.gz").exists())
+        self.assertIn("::warning title=NVD Sync::", out_buf3.getvalue())
         self.assertIn("totalResults collapsed", out_buf3.getvalue())
+
+        # Complete response with fewer than 50 CVEs must also fail closed at final completeness check
+        def fake_nvd_too_few(_url: str, out_path: Path, **_kwargs: object) -> Path:
+            out_path.write_text(
+                json.dumps({"totalResults": 10, "vulnerabilities": [{"cve": {"id": f"CVE-2026-{i}"}} for i in range(10)]}),
+                encoding="utf-8",
+            )
+            return out_path
+
+        out_buf4 = io.StringIO()
+        with tempfile.TemporaryDirectory(prefix="sran-nvd-few-") as td, contextlib.redirect_stdout(out_buf4):
+            assets_few: dict[str, dict[str, object]] = {}
+            with mock.patch.object(sv, "DIST_DIR", Path(td)), mock.patch.object(
+                sv, "download_to_file", side_effect=fake_nvd_too_few
+            ):
+                sv.sync_nvd_recent(assets_few)
+            self.assertEqual(assets_few, {})
+            self.assertFalse((Path(td) / "nvd-cves-recent.json.gz").exists())
+        self.assertIn("::warning title=NVD Sync::", out_buf4.getvalue())
+        self.assertIn("incomplete or too few CVEs", out_buf4.getvalue())
 
         # Complete 2-page fetch using real URL startIndex stages all 120 CVEs cleanly
         def fake_nvd_complete(url: str, out_path: Path, **_kwargs: object) -> Path:
