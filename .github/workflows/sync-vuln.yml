@@ -21,11 +21,31 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Run unit tests for Thai Brand Lookalike mirror & publisher
+        run: python3 -m unittest discover -s tests -v
       - name: Fetch KEV, EPSS, and NVD recent CVEs
         env:
           NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
         run: python3 scripts/sync_vuln.py
-      - name: Publish to rolling latest release
+      - name: Publish vulnerability feeds to rolling latest release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/publish_release.py
+      - name: Fetch Public Thai Brand CT Lookalikes (isolated, non-blocking)
+        id: brand_sync
+        continue-on-error: true
+        timeout-minutes: 8
+        run: python3 scripts/sync_brand_lookalikes.py
+      - name: Publish Thai Brand CT Lookalikes to rolling latest release
+        id: brand_publish
+        if: steps.brand_sync.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/publish_release.py
+      - name: Warn when Thai Brand CT Lookalikes sync was skipped or failed
+        if: steps.brand_sync.outcome != 'success'
+        run: echo "::warning title=Thai Brand Lookalikes Sync::sync_brand_lookalikes did not publish (previous rolling asset preserved)."
+      - name: Report error when Thai Brand CT Lookalikes release upload failed
+        if: steps.brand_sync.outcome == 'success' && steps.brand_publish.outcome != 'success'
+        run: echo "::error title=Thai Brand Lookalikes Publish::brand_publish failed (${{ steps.brand_publish.outcome }}) — inspect rolling release assets and manifest.json."
