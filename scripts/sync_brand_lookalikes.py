@@ -39,10 +39,11 @@ CRT_SH_URL = "https://crt.sh/"
 ASSET_FILENAME = "thai-brand-lookalikes.json.gz"
 MAX_ENTRIES = 5000
 MAX_CRT_RESPONSE_BYTES = 25 * 1024 * 1024
-DEFAULT_TOTAL_BUDGET_SECONDS = 390.0
+DEFAULT_TOTAL_BUDGET_SECONDS = 660.0
 DEFAULT_DNS_BUDGET_SECONDS = 45.0
 MAX_CONSECUTIVE_FAILURES = 5
 MIN_TOKEN_SUCCESS_RATIO = 0.6
+EXIT_SKIPPED = 75  # EX_TEMPFAIL: intentional non-fatal skip when crt.sh is degraded
 
 DOMAIN_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
@@ -359,8 +360,8 @@ def classify_mutation(domain: str) -> str:
 def fetch_crtsh_token(
     token: str,
     *,
-    timeout: int = 20,
-    retries: int = 2,
+    timeout: int = 35,
+    retries: int = 3,
     deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     qs = urllib.parse.urlencode({"q": f"%{token}%", "output": "json", "exclude": "expired", "deduplicate": "Y"})
@@ -432,7 +433,7 @@ def collect_brand_lookalikes(
     dns_resolver: Callable[[str], bool | None] | None = default_dns_resolver,
     now: dt.datetime | None = None,
     lookback_days: int | None = None,
-    pause_seconds: float = 1.0,
+    pause_seconds: float = 2.0,
     max_entries: int = MAX_ENTRIES,
     total_budget_seconds: float = DEFAULT_TOTAL_BUDGET_SECONDS,
     dns_budget_seconds: float = DEFAULT_DNS_BUDGET_SECONDS,
@@ -486,8 +487,8 @@ def collect_brand_lookalikes(
         try:
             if fetcher is fetch_crtsh_token:
                 rem = deadline - time.monotonic()
-                rem_timeout = max(5, min(20, int(rem)))
-                rem_retries = 1 if rem < 25.0 else 2
+                rem_timeout = max(5, min(35, int(rem)))
+                rem_retries = 1 if rem < 40.0 else (2 if rem < 80.0 else 3)
                 rows = fetch_crtsh_token(token, timeout=rem_timeout, retries=rem_retries, deadline=deadline)
             else:
                 rows = fetcher(token)
@@ -509,7 +510,8 @@ def collect_brand_lookalikes(
                 )
                 aborted = True
             elif pause_seconds > 0 and time.monotonic() < deadline:
-                time.sleep(min(pause_seconds, max(0.0, deadline - time.monotonic())))
+                cooldown = min(pause_seconds * (2 ** min(consecutive_failures, 3)), 16.0)
+                time.sleep(min(cooldown, max(0.0, deadline - time.monotonic())))
             return
 
         for row in rows:
@@ -629,7 +631,7 @@ def sync_thai_brand_lookalikes(
     fetcher: Callable[[str], list[dict[str, Any]]] = fetch_crtsh_token,
     dns_resolver: Callable[[str], bool | None] | None = default_dns_resolver,
     now: dt.datetime | None = None,
-    pause_seconds: float = 1.0,
+    pause_seconds: float = 2.0,
     total_budget_seconds: float = DEFAULT_TOTAL_BUDGET_SECONDS,
 ) -> bool:
     target_dist = (dist_dir or DIST_DIR).resolve()
@@ -715,7 +717,7 @@ def main() -> int:
     if ok:
         save_partial_manifest(assets, "sync-brand-lookalikes")
     print(f"Completed sync_brand_lookalikes: {len(assets)} asset(s) staged.")
-    return 0 if ok else 1
+    return 0 if ok else EXIT_SKIPPED
 
 
 if __name__ == "__main__":

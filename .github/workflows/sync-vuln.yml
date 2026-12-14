@@ -15,10 +15,10 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Run unit tests for Thai Brand Lookalike mirror & publisher
@@ -31,21 +31,35 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/publish_release.py
-      - name: Fetch Public Thai Brand CT Lookalikes (isolated, non-blocking)
+      - name: Fetch Public Thai Brand CT Lookalikes (isolated, skip-safe)
         id: brand_sync
-        continue-on-error: true
-        timeout-minutes: 8
-        run: python3 scripts/sync_brand_lookalikes.py
+        timeout-minutes: 15
+        run: |
+          rc=0
+          python3 scripts/sync_brand_lookalikes.py || rc=$?
+          case "$rc" in
+            0)
+              echo "staged=true" >> "$GITHUB_OUTPUT"
+              ;;
+            75)
+              echo "staged=false" >> "$GITHUB_OUTPUT"
+              echo "::notice title=Thai Brand Lookalikes Sync::sync_brand_lookalikes skipped publish (upstream crt.sh degraded; previous rolling asset preserved)."
+              ;;
+            *)
+              echo "staged=false" >> "$GITHUB_OUTPUT"
+              echo "::error title=Thai Brand Lookalikes Sync::sync_brand_lookalikes crashed unexpectedly (exit $rc)."
+              exit "$rc"
+              ;;
+          esac
       - name: Publish Thai Brand CT Lookalikes to rolling latest release
         id: brand_publish
-        if: steps.brand_sync.outcome == 'success'
+        if: steps.brand_sync.outputs.staged == 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/publish_release.py
-      - name: Warn when Thai Brand CT Lookalikes sync was skipped or failed
-        if: steps.brand_sync.outcome != 'success'
-        run: echo "::warning title=Thai Brand Lookalikes Sync::sync_brand_lookalikes did not publish (previous rolling asset preserved)."
       - name: Report error when Thai Brand CT Lookalikes release upload failed
-        if: steps.brand_sync.outcome == 'success' && steps.brand_publish.outcome != 'success'
-        run: echo "::error title=Thai Brand Lookalikes Publish::brand_publish failed (${{ steps.brand_publish.outcome }}) — inspect rolling release assets and manifest.json."
+        if: steps.brand_sync.outputs.staged == 'true' && steps.brand_publish.outcome != 'success'
+        run: |
+          echo "::error title=Thai Brand Lookalikes Publish::brand_publish failed (${{ steps.brand_publish.outcome }}) — inspect rolling release assets and manifest.json."
+          exit 1

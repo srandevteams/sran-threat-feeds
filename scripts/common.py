@@ -89,6 +89,8 @@ def download_to_file(
                 if max_bytes is not None and written > max_bytes:
                     raise ValueError(f"Payload exceeded {max_bytes} bytes for {url}")
                 out.write(tail)
+            if not decomp.eof:
+                raise RuntimeError(f"Truncated gzip stream for {url}")
         return written
 
     last_err: Exception | None = None
@@ -124,7 +126,7 @@ def download_to_file(
             if isinstance(exc, ValueError):
                 raise
             if attempt < retries:
-                sleep_s = float(min(2 * attempt, 8))
+                sleep_s = float(min(3 * (2 ** (attempt - 1)), 15))
                 if deadline is not None:
                     rem = deadline - time.monotonic()
                     if rem <= 1.0:

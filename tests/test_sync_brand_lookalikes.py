@@ -357,7 +357,7 @@ class SyncBrandLookalikesTest(unittest.TestCase):
         self.assertGreater(len(dl_calls), 0)
         self.assertEqual(dl_calls[0]["max_bytes"], sbl.MAX_CRT_RESPONSE_BYTES)
         self.assertIsNotNone(dl_calls[0]["deadline"])
-        self.assertEqual(dl_calls[0]["retries"], 1)  # rem < 25s caps retries to 1
+        self.assertEqual(dl_calls[0]["retries"], 1)  # rem < 40s caps retries to 1
         self.assertGreater(stats["tokens_skipped_budget"], 0)
         self.assertEqual(len(stats["skipped_tokens"]), stats["tokens_skipped_budget"])
         self.assertEqual(stats["tokens_failed"], stats["tokens_skipped_budget"])
@@ -400,6 +400,18 @@ class SyncBrandLookalikesTest(unittest.TestCase):
             with mock.patch("urllib.request.urlopen", return_value=ChunkedResp([b"abc"], {"Content-Encoding": "", "Content-Length": "100"})):
                 with self.assertRaises(RuntimeError):
                     common.download_to_file("https://example.test/trunc", Path(td) / "trunc.txt", retries=1)
+            # Truncated gzip stream (missing trailer / EOF) is rejected
+            with mock.patch("urllib.request.urlopen", return_value=ChunkedResp([gz_huge[:-8]], {"Content-Encoding": "gzip"})):
+                with self.assertRaises(RuntimeError):
+                    common.download_to_file("https://example.test/gz-trunc", Path(td) / "gz-trunc.txt", retries=1)
+            # Retry backoff sleeps follow 3s, 6s exponential schedule for retries=3
+            retry_sleeps: list[float] = []
+            with mock.patch("urllib.request.urlopen", side_effect=OSError("502")), mock.patch(
+                "common.time.sleep", side_effect=retry_sleeps.append
+            ):
+                with self.assertRaises(RuntimeError):
+                    common.download_to_file("https://example.test/retry", Path(td) / "retry.txt", retries=3)
+            self.assertEqual(retry_sleeps, [3.0, 6.0])
 
         # publish_release.load_existing_manifest: fail-closed on download error, fail-closed on missing manifest in non-empty release (F1),
         # and automatic recovery from manifest.prev.json / transient retry
@@ -442,6 +454,56 @@ class SyncBrandLookalikesTest(unittest.TestCase):
             recovered = pr.load_existing_manifest(newly_created=False, retries=2)
         self.assertEqual(dl_attempts, 2)
         self.assertIn("ieee-oui.tsv.gz", recovered["assets"])
+
+    def test_adaptive_cooldown_backoff_on_consecutive_crtsh_failures(self) -> None:
+        from unittest import mock
+
+        now = dt.datetime(2026, 12, 14, 0, 0, 0, tzinfo=dt.timezone.utc)
+        sleeps: list[float] = []
+
+        def always_502(_token: str) -> list[dict[str, str]]:
+            raise RuntimeError("HTTP Error 502: Bad Gateway")
+
+        with mock.patch("sync_brand_lookalikes.time.sleep", side_effect=sleeps.append):
+            _, stats = sbl.collect_brand_lookalikes(
+                fetcher=always_502,
+                dns_resolver=None,
+                now=now,
+                pause_seconds=2.0,
+                total_budget_seconds=600.0,
+            )
+
+        # 5 consecutive failures -> 4 adaptive cooldown sleeps (4s, 8s, 16s, 16s), then circuit breaker trips
+        self.assertEqual(sleeps, [4.0, 8.0, 16.0, 16.0])
+        self.assertEqual(stats["tokens_ok"], 0)
+        self.assertGreater(len(stats["brands_failed"]), 0)
+
+        # main() returns 0 when staged and EXIT_SKIPPED (75) when skipped (distinct from crash exit 1)
+        with mock.patch.object(sbl, "ensure_dist"), mock.patch.object(sbl, "save_partial_manifest") as mock_save, mock.patch.object(
+            sbl, "sync_thai_brand_lookalikes", return_value=False
+        ):
+            self.assertEqual(sbl.main(), sbl.EXIT_SKIPPED)
+            mock_save.assert_not_called()
+
+        with mock.patch.object(sbl, "ensure_dist"), mock.patch.object(sbl, "save_partial_manifest") as mock_save, mock.patch.object(
+            sbl, "sync_thai_brand_lookalikes", return_value=True
+        ):
+            self.assertEqual(sbl.main(), 0)
+            mock_save.assert_called_once()
+
+        # Full-budget fetch_crtsh_token passes 35s timeout and 3 retries
+        dl_calls: list[dict[str, object]] = []
+
+        def fake_dl(_url: str, out_path: Path, **kwargs: object) -> Path:
+            dl_calls.append(dict(kwargs))
+            out_path.write_text("[]", encoding="utf-8")
+            return out_path
+
+        with mock.patch.object(sbl, "download_to_file", side_effect=fake_dl):
+            sbl.collect_brand_lookalikes(dns_resolver=None, now=now, pause_seconds=0.0, total_budget_seconds=660.0)
+        self.assertGreater(len(dl_calls), 0)
+        self.assertEqual(dl_calls[0]["timeout"], 35)
+        self.assertEqual(dl_calls[0]["retries"], 3)
 
 
 if __name__ == "__main__":
