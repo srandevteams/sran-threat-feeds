@@ -1,0 +1,26 @@
+# Normalize all text files to LF (cross-platform Windows <-> Linux / GitHub Actions)
+* text=auto eol=lf
+
+*.py text eol=lf
+*.sh text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.txt text eol=lf
+*.csv text eol=lf
+*.tsv text eol=lf
+
+# Windows batch scripts keep CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary files (never perform line-ending conversion)
+*.sqlite binary
+*.db binary
+*.mmdb binary
+*.gz binary
+*.tar binary
+*.zip binary
+*.png binary
+*.jpg binary
