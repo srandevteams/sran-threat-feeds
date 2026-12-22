@@ -75,6 +75,7 @@ flowchart LR
 | `abuseipdb-s100-30d.ipv4.gz` | [borestad/blocklist-abuseipdb `abuseipdb-s100-30d.ipv4`](https://raw.githubusercontent.com/borestad/blocklist-abuseipdb/main/abuseipdb-s100-30d.ipv4) | `community-feeds` | **179,662** IPs (`1.1 MB`) | Zeek `abuseipdb.intel` (IP โจมตีความเชื่อมั่น ~100% ใน 30 วัน) |
 | `firehol-level2.netset.gz` | [firehol/blocklist-ipsets `firehol_level2.netset`](https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level2.netset) *(Blocklist.de, DShield, Greensnow)* | `community-feeds` | **18,791** IPs/CIDRs (`79 KB`) | Zeek `firehol-level2.intel` (IP โจมตีใน 48 ชม.) |
 | `suricata-et-open.tar.gz` | [Proofpoint Emerging Threats Open `emerging.rules.tar.gz`](https://rules.emergingthreats.net/open/suricata-7.0.3/emerging.rules.tar.gz) *(override ได้ด้วย `SURICATA_ET_OPEN_URL`; ตรวจ gzip tar + กฎ `.rules` >= 100 บรรทัดก่อน publish)* | `clearly-licensed` (BSD) | ~40,000+ active rules | Suricata IDS (`suricata_c1`) |
+| `suricata-th-kb.sqlite.gz` | ฐานความรู้ Suricata IDS สองภาษา (ไทย/อังกฤษ) สร้างจาก `families_th.jsonl` + `signatures_th.jsonl` แบบ offline ด้วย `scripts/build_suricata_th_kb.py` (SQLite + FTS5 + `PRAGMA integrity_check` + `VACUUM` + gzip level 9; workflow `manual-suricata-th-kb`) | `clearly-licensed` | **24,669** signatures / **5,932** families (`12.1 MiB` บีบอัดจาก `133.2 MiB`) | SRAN Security Center (คำอธิบาย Alert/Playbook ภาษาไทย-อังกฤษ และการค้นหา FTS5 สำหรับ Suricata IDS) |
 
 ---
 
@@ -131,4 +132,20 @@ SRAN_FEED_MIRROR_VERIFY_SHA256=true
 
 # Auto-Fallback กลับไปยัง URL ต้นทางเดิมอัตโนมัติเมื่อ Mirror ล่มหรือ Hash ไม่ตรง (Air-Gap ตั้งเป็น false)
 SRAN_FEED_MIRROR_FALLBACK=true
+```
+
+---
+
+## 5. การสร้างและเผยแพร่ Suricata TH/EN Knowledge Base (`suricata-th-kb.sqlite.gz`)
+
+`suricata-th-kb.sqlite.gz` เป็นไฟล์ที่สร้างแบบ Local/Manual (workflow `manual-suricata-th-kb`) จากผลลัพธ์ JSONL (`families_th.jsonl` และ `signatures_th.jsonl`):
+
+```bash
+# สร้างไฟล์ dist/suricata-th-kb.sqlite.gz และ dist/manifest.partial.json แบบ local (ยังไม่ publish)
+python scripts/build_suricata_th_kb.py \
+  --source-dir "D:\Workspaces\Office\DGX_G10\suricata-th-kb\data\output" \
+  --output dist/suricata-th-kb.sqlite.gz
+
+# สร้างและอัปโหลดขึ้น rolling GitHub Release (latest) ผ่าน publish_release.py
+python scripts/build_suricata_th_kb.py --publish
 ```

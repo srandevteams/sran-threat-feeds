@@ -34,7 +34,7 @@ echo "$EXPECTED  phishing-domains-tier-a.txt.gz" | sha256sum -c -
 
 ---
 
-## Published Assets & Schedules (24 Assets)
+## Published Assets & Schedules (25 Assets)
 
 | Schedule | Workflow | Assets | Tier |
 | --- | --- | --- | --- |
@@ -44,6 +44,7 @@ echo "$EXPECTED  phishing-domains-tier-a.txt.gz" | sha256sum -c -
 | **Daily (02:30 UTC)** | `sync-daily.yml` | `abuse-ch-ipblocklist.txt.gz`, `binarydefense.txt.gz`, `cps-cobaltstrike-ip.txt.gz`, `tor-exit.csv.gz`, `tor-relay.csv.gz`, `suricata-et-open.tar.gz` | `clearly-licensed` |
 | **Daily (02:30 UTC)** | `sync-daily.yml` | `abuseipdb-s100-30d.ipv4.gz`, `firehol-level2.netset.gz`, `GeoLite2-{Country,City,ASN}.mmdb` | `community-feeds` |
 | **Monthly (1st 02:00 UTC)** | `sync-monthly.yml` | `ieee-oui.tsv.gz`, `nuclei-community-templates.tar.gz` | `clearly-licensed` |
+| **Manual (on KB update)** | `manual-suricata-th-kb` | `suricata-th-kb.sqlite.gz` (bilingual TH/EN Suricata threat knowledge base with FTS5) | `clearly-licensed` |
 
 ---
 
@@ -75,6 +76,15 @@ echo "$EXPECTED  phishing-domains-tier-a.txt.gz" | sha256sum -c -
 - กรอก **Central Mirror Base URL** ชี้ไปเซิร์ฟเวอร์ภายใน (รองรับ `http://` หรือ LAN IP เฉพาะค่าที่ Admin กรอกเอง)
 - ปิด **Allow Upstream Auto-Fallback** เพื่อบล็อกการยิงออกอินเทอร์เน็ตโดยสมบูรณ์ และกด **Refresh Manifest**
 
+### D. สร้างและเผยแพร่ Suricata TH/EN Knowledge Base (`suricata-th-kb.sqlite.gz`)
+```bash
+# Build locally (generates dist/suricata-th-kb.sqlite.gz + dist/manifest.partial.json)
+python scripts/build_suricata_th_kb.py
+
+# Build and publish to the rolling `latest` GitHub Release
+python scripts/build_suricata_th_kb.py --publish
+```
+
 ---
 
 ### Why 2-Tier Phishing Split?
@@ -88,4 +98,4 @@ phishing domains with shared cloud hosting URLs (such as `sites.google.com/view/
 
 ## License & Compliance
 
-See [`FEEDS.md`](FEEDS.md) for the complete Thai/English catalog of all 24 mirrored assets, 8 live API endpoints, and 4 RSS sources, and see [`NOTICE.md`](NOTICE.md) and [`ATTRIBUTION.md`](ATTRIBUTION.md) for the exact license tier and attribution of every upstream dataset. Tooling in this repo is MIT-licensed ([`LICENSE`](LICENSE)).
+See [`FEEDS.md`](FEEDS.md) for the complete Thai/English catalog of all 25 mirrored assets, 8 live API endpoints, and 4 RSS sources, and see [`NOTICE.md`](NOTICE.md) and [`ATTRIBUTION.md`](ATTRIBUTION.md) for the exact license tier and attribution of every upstream dataset. Tooling in this repo is MIT-licensed ([`LICENSE`](LICENSE)).
