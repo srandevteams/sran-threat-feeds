@@ -4,8 +4,19 @@
 
 - **Public Mirror Repository**: <https://github.com/srandevteams/sran-threat-feeds>
 - **Rolling Release (`latest`)**: <https://github.com/srandevteams/sran-threat-feeds/releases/tag/latest>
-- **SHA-256 Manifest**: <https://github.com/srandevteams/sran-threat-feeds/releases/latest/download/manifest.json>
+- **SHA-256 Manifest (`schema_version: 2`)**: <https://github.com/srandevteams/sran-threat-feeds/releases/latest/download/manifest.json>
+- **Central Registry Source**: [`registry.json`](registry.json) — ควบคุม `mirror_base`, `endpoints`, และ `rss_sources` ที่ publish ลงใน `manifest.json` v2
 - **กลไกใน SRAN Security Center (`v3.398.0+`)**: ดึงจาก `srandevteams/sran-threat-feeds` เป็น **Primary** พร้อมตรวจ `SHA-256` จาก `manifest.json` และ **Auto-Fallback** กลับไปต้นทางอัตโนมัติหาก Mirror ไม่พร้อมใช้งาน
+
+### โครงสร้าง `manifest.json` v2 (`schema_version: 2`)
+
+ตั้งแต่ Unified Central Feed Hub เป็นต้นไป `publish_release.py` อ่านและตรวจสอบ [`registry.json`](registry.json) (บังคับ `https://` เท่านั้น ปฏิเสธ private/loopback IP และ credentials ใน URL) แล้วปล่อยฟิลด์เพิ่มใน `manifest.json` โดยคงโครงสร้าง `assets` แบบ v1 ครบ 100%:
+
+- **`schema_version`**: `2`
+- **`mirror_base`**: `null` หรือ HTTPS URL ปลายทางใหม่ (กรณีต้องย้ายโฮสต์ในอนาคต — client รองรับ relocation สูงสุด 1 hop เฉพาะ public HTTPS)
+- **`endpoints`**: พจนานุกรม URL กลางสำหรับ Live API ที่ไม่สามารถพรี-มิเรอร์เป็นไฟล์ได้ (`nvd_cve`, `osv_querybatch`, `osv_vulns`, `msrc_updates`, `msrc_cvrf`, `first_epss`, `crt_sh`, `rdap_domain`)
+- **`rss_sources`**: รายการแหล่งข่าว RSS เริ่มต้น 4 แหล่งสำหรับ VulnNews (`The Hacker News`, `BleepingComputer`, `SecurityWeek`, `ThaiCERT`)
+- **`assets`**: แผนที่ metadata ของไฟล์ฟีดทั้งหมด (รูปแบบเดียวกับ v1 ทุกฟิลด์: `filename`, `category`, `license_tier`, `source_url`, `sha256`, `bytes`, `record_count`, `updated_at`)
 
 ---
 
@@ -63,6 +74,7 @@ flowchart LR
 | `tor-relay.csv.gz` | Tor Onionoo via [burachai-x/tornode-database `latest.all.csv`](https://raw.githubusercontent.com/burachai-x/tornode-database/main/torlist-db/latest.all.csv) | `clearly-licensed` | **15,376** rows (`379 KB`) | Zeek `tor-relay.intel` (Outbound ไปยัง Tor Guard/Relay) |
 | `abuseipdb-s100-30d.ipv4.gz` | [borestad/blocklist-abuseipdb `abuseipdb-s100-30d.ipv4`](https://raw.githubusercontent.com/borestad/blocklist-abuseipdb/main/abuseipdb-s100-30d.ipv4) | `community-feeds` | **179,662** IPs (`1.1 MB`) | Zeek `abuseipdb.intel` (IP โจมตีความเชื่อมั่น ~100% ใน 30 วัน) |
 | `firehol-level2.netset.gz` | [firehol/blocklist-ipsets `firehol_level2.netset`](https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level2.netset) *(Blocklist.de, DShield, Greensnow)* | `community-feeds` | **18,791** IPs/CIDRs (`79 KB`) | Zeek `firehol-level2.intel` (IP โจมตีใน 48 ชม.) |
+| `suricata-et-open.tar.gz` | [Proofpoint Emerging Threats Open `emerging.rules.tar.gz`](https://rules.emergingthreats.net/open/suricata-7.0.3/emerging.rules.tar.gz) *(override ได้ด้วย `SURICATA_ET_OPEN_URL`; ตรวจ gzip tar + กฎ `.rules` >= 100 บรรทัดก่อน publish)* | `clearly-licensed` (BSD) | ~40,000+ active rules | Suricata IDS (`suricata_c1`) |
 
 ---
 
@@ -81,19 +93,24 @@ flowchart LR
 | ไฟล์บน Mirror | แหล่งข้อมูลต้นทาง (Upstream URL) | License Tier | รอบซิงค์ | ข้อมูลล่าสุดบน Mirror | ใช้ทำอะไร |
 | --- | --- | --- | --- | --- | --- |
 | `ieee-oui.tsv.gz` | IEEE Registration Authority: [`oui.csv`](https://standards-oui.ieee.org/oui/oui.csv) (`MA-L`), [`mam.csv`](https://standards-oui.ieee.org/oui28/mam.csv) (`MA-M`), [`oui36.csv`](https://standards-oui.ieee.org/oui36/oui36.csv) (`MA-S`) | `clearly-licensed` (IEEE Public Registry) | เดือนละครั้ง (วันที่ 1, `sync-monthly.yml`) | **54,731** MAC prefixes (`568 KB`) | ระบุยี่ห้ออุปกรณ์จาก MAC Address (Inventory, BYOD, IoT, NAC) |
+| `nuclei-community-templates.tar.gz` | [ProjectDiscovery `nuclei-templates` Latest Release](https://api.github.com/repos/projectdiscovery/nuclei-templates/releases/latest) *(ดึง `tarball_url` ล่าสุด หรือ override ด้วย `NUCLEI_TEMPLATES_URL`; ตรวจ gzip tar + ไฟล์ YAML `.yaml`/`.yml` >= 100 ไฟล์ก่อน publish)* | `clearly-licensed` (MIT) | ~10,000+ YAML templates | เดือนละครั้ง (วันที่ 1, `sync-monthly.yml`) | สแกนช่องโหว่ผ่าน `NucleiRunner` (VM Scanner) |
 | `GeoLite2-Country.mmdb` | MaxMind GeoLite2 via [burachai-x/geolite-database](https://raw.githubusercontent.com/burachai-x/geolite-database/main/v2/GeoLite2-Country.mmdb) | `community-feeds` (CC BY-SA 4.0) | รายวัน (`sync-daily.yml`) | `3.4 MB` | ระบุประเทศของ IP ภายนอก (NDR, Attacks, VPN) |
 | `GeoLite2-City.mmdb` | MaxMind GeoLite2 via [burachai-x/geolite-database](https://raw.githubusercontent.com/burachai-x/geolite-database/main/v2/GeoLite2-City.mmdb) | `community-feeds` (CC BY-SA 4.0) | รายวัน (`sync-daily.yml`) | `50.3 MB` | ระบุเมือง/พิกัด IP |
 | `GeoLite2-ASN.mmdb` | MaxMind GeoLite2 via [burachai-x/geolite-database](https://raw.githubusercontent.com/burachai-x/geolite-database/main/v2/GeoLite2-ASN.mmdb) | `community-feeds` (CC BY-SA 4.0) | รายวัน (`sync-daily.yml`) | `9.0 MB` | ระบุองค์กร/ISP เจ้าของหมายเลข IP (ASN) |
 
 ---
 
-## 3. แหล่งข้อมูลที่ยิงตรงไปยังต้นทาง (ไม่ได้ Mirror ใน GitHub Release)
+## 3. แหล่งข้อมูล Live API ที่แจก URL ผ่าน `manifest.json` v2 (`endpoints` / `rss_sources`) และแหล่งยิงตรง
 
-| แหล่งข้อมูล | เหตุผลที่ยิงตรง / ไม่ได้ Mirror | การใช้งานใน SRAN |
+| แหล่งข้อมูล | Key ใน `manifest.json` v2 / เหตุผลที่ยิงตรง | การใช้งานใน SRAN |
 | --- | --- | --- |
-| **OSV.dev API** (`https://api.osv.dev/v1/querybatch`, `/v1/vulns/`) | เป็นการ Query แบบเจาะจงตามรายชื่อและเวอร์ชันแพ็กเกจ Linux ที่ติดตั้งจริงบนเครื่องลูกข่ายแต่ละเครื่อง | สแกนช่องโหว่แพ็กเกจ Linux (`OsvClient` / `VulnScanner`) |
+| **OSV.dev API** (`https://api.osv.dev/v1/querybatch`, `/v1/vulns/`) | `endpoints.osv_querybatch`, `endpoints.osv_vulns` — Query แบบเจาะจงตามแพ็กเกจ/เวอร์ชันจริงบนเครื่องลูกข่าย | สแกนช่องโหว่แพ็กเกจ Linux (`OsvClient`) |
+| **Microsoft MSRC CVRF v3.0** (`https://api.msrc.microsoft.com/cvrf/v3.0/updates`, `/cvrf/`) | `endpoints.msrc_updates`, `endpoints.msrc_cvrf` — ดึงประกาศรายเดือนตาม Windows Build/KB | สแกนช่องโหว่ Windows (`MsrcClient`) |
+| **NIST NVD CVE API 2.0** (`https://services.nvd.nist.gov/rest/json/cves/2.0`) | `endpoints.nvd_cve` — ใช้เป็น fallback / query เฉพาะเจาะจงเสริม `nvd-cves-recent.json.gz` | `NvdClient`, `WinAppClient` |
+| **FIRST.org EPSS API** (`https://api.first.org/data/v1/epss`) | `endpoints.first_epss` — query คะแนน EPSS ราย CVE เมื่อจำเป็น | `OsvClient` |
+| **crt.sh & RDAP** (`https://crt.sh/`, `https://rdap.org/domain/`) | `endpoints.crt_sh`, `endpoints.rdap_domain` — ตรวจสอบ CT Log และอายุโดเมนแบบ on-demand | `LookalikeHunterService`, `DomainReconService` |
+| **Default VulnNews RSS (4 แหล่ง)** | `rss_sources` (`The Hacker News`, `BleepingComputer`, `SecurityWeek`, `ThaiCERT`) | ข่าวช่องโหว่ (`vuln-news:fetch`) |
 | **Cloudflare GraphQL & REST v4 API** | เป็นข้อมูล Private Telemetry เฉพาะบัญชีและ Zone ขององค์กร (ต้องใช้ API Token) | ตรวจจับ WAF Events, Traffic Analytics และ Origin Bypass (`cloudflare:sync`) |
-| **Suricata IDS Rules (`suricata.rules`, 48 MB)** | จัดการผ่าน Pipeline ของ Suricata Ruleset / License ของเครื่อง Appliance โดยตรง | ตรวจจับแพ็กเก็ตโจมตีระดับเครือข่าย (`suricata_c1`) |
 | **PhishTank** (`https://data.phishtank.com/data/<app_key>/online-valid.json.gz`) | ปิดอยู่โดยค่าเริ่มต้น — เปิดใช้ได้เองใน `/phishing?tab=feeds` เมื่อใส่ `app_key` หรือ Custom Mirror (ปฏิเสธ `.php_serialized` เสมอ) | เสริมฐานข้อมูลฟิชชิ่ง Tier-A & Tier-B ใน `PhishingFeedService` |
 
 ---

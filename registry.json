@@ -1,0 +1,31 @@
+{
+  "mirror_base": null,
+  "endpoints": {
+    "nvd_cve": "https://services.nvd.nist.gov/rest/json/cves/2.0",
+    "osv_querybatch": "https://api.osv.dev/v1/querybatch",
+    "osv_vulns": "https://api.osv.dev/v1/vulns/",
+    "msrc_updates": "https://api.msrc.microsoft.com/cvrf/v3.0/updates",
+    "msrc_cvrf": "https://api.msrc.microsoft.com/cvrf/v3.0/cvrf/",
+    "first_epss": "https://api.first.org/data/v1/epss",
+    "crt_sh": "https://crt.sh/",
+    "rdap_domain": "https://rdap.org/domain/"
+  },
+  "rss_sources": [
+    {
+      "name": "The Hacker News",
+      "url": "https://feeds.feedburner.com/TheHackersNews"
+    },
+    {
+      "name": "BleepingComputer",
+      "url": "https://www.bleepingcomputer.com/feed/"
+    },
+    {
+      "name": "SecurityWeek",
+      "url": "https://www.securityweek.com/feed/"
+    },
+    {
+      "name": "ThaiCERT",
+      "url": "https://www.thaicert.or.th/feed/"
+    }
+  ]
+}
