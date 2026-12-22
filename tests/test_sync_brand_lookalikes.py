@@ -797,6 +797,229 @@ class SyncBrandLookalikesTest(unittest.TestCase):
             self.assertNotIn("kasikornline.com", tier_a)
             self.assertIn("krungsrisecurities-login.top", tier_a)
 
+    def test_sync_fast_sharded_manifest_dedup_fail_closed_and_fallback(self) -> None:
+        from unittest import mock
+        import sync_fast as sf
+
+        # 1. Manifest parser strips BOM, deduplicates, ignores comments/blank lines, rejects traversal/URLs/.manifest.txt, and flags cap overflow
+        raw_manifest = "\ufeff" + "\n".join(
+            [
+                "# comment",
+                "",
+                "phishing-links-ACTIVE1.txt",
+                "phishing-links-ACTIVE1.txt",
+                "phishing-links-ACTIVE.manifest.txt",
+                "../escape.txt",
+                "sub/nested.txt",
+                "https://evil.example/a.txt",
+                "phishing-links-ACTIVE2.txt",
+                "not-a-txt.csv",
+            ]
+        )
+        shards, rejected, truncated = sf.parse_phishing_manifest(raw_manifest)
+        self.assertEqual(shards, ["phishing-links-ACTIVE1.txt", "phishing-links-ACTIVE2.txt"])
+        self.assertIn("phishing-links-ACTIVE.manifest.txt", rejected)
+        self.assertIn("../escape.txt", rejected)
+        self.assertFalse(truncated)
+
+        over_cap = "\n".join(f"phishing-links-ACTIVE{i}.txt" for i in range(1, sf.MAX_PHISHING_SHARDS + 3))
+        cap_shards, cap_rej, cap_trunc = sf.parse_phishing_manifest(over_cap)
+        self.assertEqual(len(cap_shards), sf.MAX_PHISHING_SHARDS)
+        self.assertEqual(cap_rej, [])
+        self.assertTrue(cap_trunc)
+
+        # 2. Multi-shard happy path downloads each deduplicated shard once and records manifest source_url
+        shard1 = "\n".join(f"https://shard1-phish-{i}.example.top/login" for i in range(300))
+        shard2 = "\n".join(f"https://shard2-phish-{i}.example.top/verify" for i in range(300))
+        today1 = "https://kbank-fresh-today.example.top/otp\n"
+        seen_urls: list[str] = []
+
+        def fake_sharded_dl(url: str, dest: Path, **_kwargs: object) -> Path:
+            seen_urls.append(url)
+            if url == sf.PHISHING_DB_NEW_TODAY_MANIFEST:
+                dest.write_text("\ufeffphishing-links-NEW-today1.txt\r\nphishing-links-NEW-today1.txt\r\n", encoding="utf-8")
+            elif url == f"{sf.PHISHING_DB_NEW_TODAY_DIR}/phishing-links-NEW-today1.txt":
+                dest.write_text(today1, encoding="utf-8")
+            elif url == sf.PHISHING_DB_ACTIVE_MANIFEST:
+                dest.write_text("phishing-links-ACTIVE1.txt\nphishing-links-ACTIVE1.txt\nphishing-links-ACTIVE2.txt\n", encoding="utf-8")
+            elif url == f"{sf.PHISHING_DB_ACTIVE_DIR}/phishing-links-ACTIVE1.txt":
+                dest.write_text(shard1, encoding="utf-8")
+            elif url == f"{sf.PHISHING_DB_ACTIVE_DIR}/phishing-links-ACTIVE2.txt":
+                dest.write_text(shard2, encoding="utf-8")
+            else:
+                raise RuntimeError(f"Unexpected URL: {url}")
+            return dest
+
+        with tempfile.TemporaryDirectory(prefix="sran-sharded-ok-") as td:
+            assets: dict[str, dict[str, object]] = {}
+            with mock.patch.object(sf, "DIST_DIR", Path(td)), mock.patch.object(
+                sf, "ensure_dist", return_value=Path(td)
+            ), mock.patch.object(sf, "download_to_file", side_effect=fake_sharded_dl):
+                sf.sync_phishing_db(assets)
+            self.assertIn("phishing-domains-tier-a.txt.gz", assets)
+            self.assertEqual(assets["phishing-domains-tier-a.txt.gz"]["source_url"], sf.PHISHING_DB_ACTIVE_MANIFEST)
+            self.assertEqual(seen_urls.count(f"{sf.PHISHING_DB_ACTIVE_DIR}/phishing-links-ACTIVE1.txt"), 1)
+            tier_a = set(gzip.decompress((Path(td) / "phishing-domains-tier-a.txt.gz").read_bytes()).decode("utf-8").splitlines())
+            self.assertIn("kbank-fresh-today.example.top", tier_a)
+            self.assertIn("shard1-phish-0.example.top", tier_a)
+            self.assertIn("shard2-phish-0.example.top", tier_a)
+
+        # 3. Fail-closed on partial ACTIVE shard failure (must NOT stage partial asset)
+        def fake_partial_shard_fail(url: str, dest: Path, **_kwargs: object) -> Path:
+            if url in (sf.PHISHING_DB_NEW_TODAY_MANIFEST, sf.PHISHING_DB_NEW_TODAY):
+                raise RuntimeError("HTTP Error 404: Not Found")
+            if url == sf.PHISHING_DB_ACTIVE_MANIFEST:
+                dest.write_text("phishing-links-ACTIVE1.txt\nphishing-links-ACTIVE2.txt\n", encoding="utf-8")
+                return dest
+            if url == f"{sf.PHISHING_DB_ACTIVE_DIR}/phishing-links-ACTIVE1.txt":
+                dest.write_text(shard1 + "\n" + shard2, encoding="utf-8")
+                return dest
+            raise RuntimeError("HTTP 503 on shard 2")
+
+        with tempfile.TemporaryDirectory(prefix="sran-sharded-partial-") as td:
+            assets_fail: dict[str, dict[str, object]] = {}
+            with mock.patch.object(sf, "DIST_DIR", Path(td)), mock.patch.object(
+                sf, "ensure_dist", return_value=Path(td)
+            ), mock.patch.object(sf, "download_to_file", side_effect=fake_partial_shard_fail):
+                sf.sync_phishing_db(assets_fail)
+            self.assertEqual(assets_fail, {})
+            self.assertFalse((Path(td) / "phishing-domains-tier-a.txt.gz").exists())
+
+        # 4. Fail-closed on mixed valid+invalid manifest lines, shard-cap overflow, and transient 503 manifest error
+        for label, bad_manifest_cb in (
+            (
+                "mixed",
+                lambda u, d, **_k: (d.write_text("phishing-links-ACTIVE1.txt\n../bad.txt\n", encoding="utf-8"), d)[1]
+                if u == sf.PHISHING_DB_ACTIVE_MANIFEST
+                else (_ for _ in ()).throw(RuntimeError("HTTP Error 404")),
+            ),
+            (
+                "overflow",
+                lambda u, d, **_k: (d.write_text(over_cap, encoding="utf-8"), d)[1]
+                if u == sf.PHISHING_DB_ACTIVE_MANIFEST
+                else (_ for _ in ()).throw(RuntimeError("HTTP Error 404")),
+            ),
+            (
+                "transient-503",
+                lambda u, _d, **_k: (_ for _ in ()).throw(RuntimeError("HTTP Error 503: Service Unavailable"))
+                if u == sf.PHISHING_DB_ACTIVE_MANIFEST
+                else (_ for _ in ()).throw(RuntimeError("HTTP Error 404")),
+            ),
+        ):
+            with tempfile.TemporaryDirectory(prefix=f"sran-sharded-{label}-") as td:
+                assets_bad: dict[str, dict[str, object]] = {}
+                with mock.patch.object(sf, "DIST_DIR", Path(td)), mock.patch.object(
+                    sf, "ensure_dist", return_value=Path(td)
+                ), mock.patch.object(sf, "download_to_file", side_effect=bad_manifest_cb):
+                    sf.sync_phishing_db(assets_bad)
+                self.assertEqual(assets_bad, {}, f"Expected fail-closed for {label}")
+
+        # 5. Legacy single-file fallback ONLY when manifest returns 404
+        def fake_legacy_fallback(url: str, dest: Path, **_kwargs: object) -> Path:
+            if url in (sf.PHISHING_DB_NEW_TODAY_MANIFEST, sf.PHISHING_DB_NEW_TODAY, sf.PHISHING_DB_ACTIVE_MANIFEST):
+                raise RuntimeError("HTTP Error 404: Not Found")
+            if url == sf.PHISHING_DB_ACTIVE:
+                dest.write_text(shard1 + "\n" + shard2, encoding="utf-8")
+                return dest
+            raise RuntimeError(f"Unexpected URL: {url}")
+
+        with tempfile.TemporaryDirectory(prefix="sran-sharded-legacy-") as td:
+            assets_leg: dict[str, dict[str, object]] = {}
+            with mock.patch.object(sf, "DIST_DIR", Path(td)), mock.patch.object(
+                sf, "ensure_dist", return_value=Path(td)
+            ), mock.patch.object(sf, "download_to_file", side_effect=fake_legacy_fallback):
+                sf.sync_phishing_db(assets_leg)
+            self.assertIn("phishing-domains-tier-a.txt.gz", assets_leg)
+            self.assertEqual(assets_leg["phishing-domains-tier-a.txt.gz"]["source_url"], sf.PHISHING_DB_ACTIVE)
+
+    def test_ctlogs_supplements_with_crtsh_on_cap_or_zero_matches_and_respects_breaker(self) -> None:
+        from unittest import mock
+
+        now = dt.datetime(2026, 12, 22, 12, 0, 0, tzinfo=dt.timezone.utc)
+        call_trace: list[str] = []
+        crtsh_called_tokens: list[str] = []
+
+        # Case A: ctlogs returns official-only certs (0 lookalike matches) for 'kasikorn' and a valid lookalike (< cap) for 'scbeasy'.
+        # Expect crt.sh supplement to run in a SECOND PASS after all ctlogs primary+tail calls complete,
+        # running for 'kasikorn' (finding lookalike) and NOT running for 'scbeasy'.
+        def fake_ctlogs_a(token: str, **_kwargs: object) -> list[dict[str, object]]:
+            call_trace.append(f"ctlogs:{token}")
+            if token == "kasikorn":
+                return [{"name_value": "openapi.kasikornbank.com", "not_before": "2026-12-20T00:00:00Z", "issuer_name": "GlobalSign"}]
+            if token == "scbeasy":
+                return [{"name_value": "scbeasy-verify.top", "not_before": "2026-12-20T00:00:00Z", "issuer_name": "Let's Encrypt"}]
+            return []
+
+        def fake_crtsh_a(token: str, **_kwargs: object) -> list[dict[str, object]]:
+            call_trace.append(f"crtsh:{token}")
+            crtsh_called_tokens.append(token)
+            if token == "kasikorn":
+                return [{"name_value": "kasikorn-otp-login.top", "not_before": "2026-12-21T00:00:00Z", "issuer_name": "Let's Encrypt"}]
+            return []
+
+        with mock.patch.object(sbl, "fetch_ctlogs_token", side_effect=fake_ctlogs_a), mock.patch.object(
+            sbl, "fetch_crtsh_token", side_effect=fake_crtsh_a
+        ):
+            entries, stats = sbl.collect_brand_lookalikes(dns_resolver=None, now=now, pause_seconds=0.0, total_budget_seconds=660.0)
+
+        domains = {e["domain"] for e in entries}
+        self.assertIn("kasikorn-otp-login.top", domains)
+        self.assertIn("scbeasy-verify.top", domains)
+        self.assertIn("kasikorn", crtsh_called_tokens)
+        self.assertNotIn("scbeasy", crtsh_called_tokens)
+        self.assertEqual(stats["tokens_failed"], 0)
+        self.assertGreater(stats["supplement_attempted"], 0)
+        self.assertEqual(stats["supplement_domains_added"], 1)
+        # Verify all primary+tail ctlogs calls finished BEFORE the first supplemental crt.sh call
+        last_ctlogs_idx = max(i for i, item in enumerate(call_trace) if item.startswith("ctlogs:"))
+        first_crtsh_idx = min(i for i, item in enumerate(call_trace) if item.startswith("crtsh:"))
+        self.assertLess(last_ctlogs_idx, first_crtsh_idx)
+
+        # Case B: ctlogs hits row cap (>= CTLOGS_ROW_CAP_HINT) even with 1 match -> still supplements with crt.sh
+        crtsh_cap_calls: list[str] = []
+
+        def fake_ctlogs_cap(token: str, **_kwargs: object) -> list[dict[str, object]]:
+            if token == "kbank":
+                rows = [{"name_value": f"sub{i}.akbank.com.tr", "not_before": "2026-12-20T00:00:00Z", "issuer_name": "DigiCert"} for i in range(95)]
+                rows.append({"name_value": "kbank-login-a.top", "not_before": "2026-12-20T00:00:00Z", "issuer_name": "Let's Encrypt"})
+                return rows
+            return [{"name_value": f"{token}-login.top", "not_before": "2026-12-20T00:00:00Z", "issuer_name": "Let's Encrypt"}]
+
+        def fake_crtsh_cap(token: str, **_kwargs: object) -> list[dict[str, object]]:
+            crtsh_cap_calls.append(token)
+            if token == "kbank":
+                return [{"name_value": "kbank-login-b.top", "not_before": "2026-12-21T00:00:00Z", "issuer_name": "Let's Encrypt"}]
+            return []
+
+        with mock.patch.object(sbl, "fetch_ctlogs_token", side_effect=fake_ctlogs_cap), mock.patch.object(
+            sbl, "fetch_crtsh_token", side_effect=fake_crtsh_cap
+        ):
+            entries_cap, stats_cap = sbl.collect_brand_lookalikes(dns_resolver=None, now=now, pause_seconds=0.0, total_budget_seconds=660.0)
+
+        cap_domains = {e["domain"] for e in entries_cap}
+        self.assertIn("kbank", crtsh_cap_calls)
+        self.assertIn("kbank-login-a.top", cap_domains)
+        self.assertIn("kbank-login-b.top", cap_domains)
+        self.assertEqual(stats_cap["supplement_domains_added"], 1)
+
+        # Case C: supplemental crt.sh 2-strike breaker stops retrying crt.sh without failing tokens_ok
+        sup_fail_count = 0
+
+        def fake_crtsh_fail(_token: str, **_kwargs: object) -> list[dict[str, object]]:
+            nonlocal sup_fail_count
+            sup_fail_count += 1
+            raise RuntimeError("HTTP Error 502: Bad Gateway")
+
+        with mock.patch.object(sbl, "fetch_ctlogs_token", return_value=[]), mock.patch.object(
+            sbl, "fetch_crtsh_token", side_effect=fake_crtsh_fail
+        ):
+            _, stats_b = sbl.collect_brand_lookalikes(dns_resolver=None, now=now, pause_seconds=0.0, total_budget_seconds=660.0)
+
+        self.assertEqual(sup_fail_count, sbl.CRTSH_SUPPLEMENT_MAX_FAILURES)
+        self.assertEqual(stats_b["tokens_failed"], 0)
+        self.assertEqual(stats_b["tokens_ok"], stats_b["tokens_total"])
+        self.assertEqual(stats_b["supplement_failed"], sbl.CRTSH_SUPPLEMENT_MAX_FAILURES)
+
 
 if __name__ == "__main__":
     unittest.main()

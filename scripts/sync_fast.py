@@ -14,6 +14,8 @@ import ipaddress
 import re
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.parse
 from pathlib import Path
 from typing import Any
@@ -29,8 +31,21 @@ from common import (
 )
 from sync_brand_lookalikes import OFFICIAL_THAI_BRAND_ROOTS
 
-PHISHING_DB_ACTIVE = "https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-links-ACTIVE.txt"
-PHISHING_DB_NEW_TODAY = "https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-links-NEW-today.txt"
+PHISHING_DB_RAW_BASE = "https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master"
+PHISHING_DB_ACTIVE_DIR = f"{PHISHING_DB_RAW_BASE}/phishing-links-ACTIVE"
+PHISHING_DB_ACTIVE_MANIFEST = f"{PHISHING_DB_ACTIVE_DIR}/phishing-links-ACTIVE.manifest.txt"
+PHISHING_DB_NEW_TODAY_DIR = f"{PHISHING_DB_RAW_BASE}/phishing-links-NEW-today"
+PHISHING_DB_NEW_TODAY_MANIFEST = f"{PHISHING_DB_NEW_TODAY_DIR}/phishing-links-NEW-today.manifest.txt"
+# Legacy single-file URLs retained as automatic fallback if upstream reverts or in legacy mocks.
+PHISHING_DB_ACTIVE = f"{PHISHING_DB_RAW_BASE}/phishing-links-ACTIVE.txt"
+PHISHING_DB_NEW_TODAY = f"{PHISHING_DB_RAW_BASE}/phishing-links-NEW-today.txt"
+
+SHARD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.txt$")
+MAX_PHISHING_SHARDS = 64
+MAX_MANIFEST_BYTES = 1024 * 1024
+MAX_SHARD_BYTES = 200 * 1024 * 1024
+ACTIVE_TOTAL_DEADLINE_SECONDS = 480.0
+TODAY_TOTAL_DEADLINE_SECONDS = 90.0
 
 DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 S3_HOST_RE = re.compile(r"^s3(?:-[a-z0-9-]+|\.[a-z0-9-]+)?\.amazonaws\.com$")
@@ -100,6 +115,119 @@ def is_public_ipv4(host: str) -> bool:
         return ip.is_global
     except ValueError:
         return False
+
+
+def parse_phishing_manifest(raw_text: str) -> tuple[list[str], list[str], bool]:
+    """
+    Parse deduplicated, safe single-segment .txt shard filenames from a Phishing.Database manifest.
+    Returns (shards, rejected_lines, truncated). Strips UTF-8 BOM and rejects self-referential
+    *.manifest.txt entries or traversal/URL strings so callers can fail closed on partial/corrupt manifests.
+    """
+    cleaned = raw_text.lstrip("\ufeff")
+    shards: list[str] = []
+    rejected: list[str] = []
+    seen: set[str] = set()
+    truncated = False
+    for raw_line in cleaned.splitlines():
+        name = raw_line.strip()
+        if not name or name.startswith("#"):
+            continue
+        if ".." in name or name.lower().endswith(".manifest.txt") or not SHARD_NAME_RE.match(name):
+            rejected.append(name[:120])
+            continue
+        if name not in seen:
+            if len(shards) >= MAX_PHISHING_SHARDS:
+                truncated = True
+                continue
+            seen.add(name)
+            shards.append(name)
+    return shards, rejected, truncated
+
+
+def download_phishing_shards(
+    *,
+    manifest_url: str,
+    shard_base_url: str,
+    legacy_url: str,
+    tdir: Path,
+    prefix: str,
+    manifest_timeout: int = 30,
+    shard_timeout: int = 180,
+    total_budget_seconds: float = ACTIVE_TOTAL_DEADLINE_SECONDS,
+) -> tuple[list[Path], str]:
+    """
+    Download sharded Phishing.Database feed via its manifest.txt, falling back to legacy single-file URL
+    ONLY on HTTP 404 (upstream reverted) or when a manifest returns 0 valid shard names (e.g. legacy mock).
+    Fails closed (raises) on transient manifest errors, mixed valid+rejected manifest lines, shard-cap overflow,
+    or any partial shard download failure, with a single overall deadline and per-shard byte cap.
+    """
+    deadline = time.monotonic() + max(10.0, total_budget_seconds)
+    shards: list[str] = []
+    manifest_path = tdir / f"{prefix}-manifest.txt"
+    fallback_to_legacy = False
+    try:
+        download_to_file(
+            manifest_url,
+            manifest_path,
+            timeout=manifest_timeout,
+            deadline=deadline,
+            max_bytes=MAX_MANIFEST_BYTES,
+        )
+        shards, rejected, truncated = parse_phishing_manifest(
+            manifest_path.read_text(encoding="utf-8", errors="replace")
+        )
+        if truncated:
+            raise ValueError(
+                f"Manifest {manifest_url} exceeded MAX_PHISHING_SHARDS ({MAX_PHISHING_SHARDS}); refusing partial sync"
+            )
+        if shards and rejected:
+            raise ValueError(
+                f"Manifest {manifest_url} contained {len(rejected)} invalid line(s) alongside {len(shards)} shard(s): {rejected[0]}"
+            )
+        if not shards:
+            print(f"  [info] {prefix} manifest contained no valid shard names; falling back to legacy URL")
+            fallback_to_legacy = True
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            print(f"  [info] {prefix} manifest returned HTTP 404; falling back to legacy URL")
+            fallback_to_legacy = True
+        else:
+            raise
+    except RuntimeError as exc:
+        # download_to_file wraps urllib.error.HTTPError into RuntimeError("Failed downloading ...: HTTP Error 404: ...")
+        if "HTTP Error 404" in str(exc) or "HTTP 404" in str(exc):
+            print(f"  [info] {prefix} manifest returned 404; falling back to legacy URL")
+            fallback_to_legacy = True
+        else:
+            raise
+
+    if not fallback_to_legacy and shards:
+        paths: list[Path] = []
+        total_bytes = 0
+        for idx, shard_name in enumerate(shards, start=1):
+            shard_url = f"{shard_base_url.rstrip('/')}/{shard_name}"
+            shard_dest = tdir / f"{prefix}-shard-{idx}.txt"
+            download_to_file(
+                shard_url,
+                shard_dest,
+                timeout=shard_timeout,
+                deadline=deadline,
+                max_bytes=MAX_SHARD_BYTES,
+            )
+            total_bytes += shard_dest.stat().st_size
+            paths.append(shard_dest)
+        print(f"  [info] {prefix} manifest loaded {len(paths)} shard(s), {total_bytes} bytes total")
+        return paths, manifest_url
+
+    legacy_dest = tdir / f"{prefix}-legacy.txt"
+    download_to_file(
+        legacy_url,
+        legacy_dest,
+        timeout=shard_timeout,
+        deadline=deadline,
+        max_bytes=MAX_SHARD_BYTES,
+    )
+    return [legacy_dest], legacy_url
 
 
 def sync_phishing_db(assets: dict[str, dict[str, Any]]) -> None:
@@ -177,19 +305,40 @@ def sync_phishing_db(assets: dict[str, dict[str, Any]]) -> None:
                         else:
                             general_urls.append(norm_url)
 
+    active_source_url = PHISHING_DB_ACTIVE_MANIFEST
     with tempfile.TemporaryDirectory(prefix="sran-phish-") as td:
         tdir = Path(td)
         # 1. Best-effort today's fresh links first (highest priority)
         try:
-            today_path = download_to_file(PHISHING_DB_NEW_TODAY, tdir / "today.txt", timeout=30)
-            process_file(today_path, force_priority=True)
+            today_paths, _ = download_phishing_shards(
+                manifest_url=PHISHING_DB_NEW_TODAY_MANIFEST,
+                shard_base_url=PHISHING_DB_NEW_TODAY_DIR,
+                legacy_url=PHISHING_DB_NEW_TODAY,
+                tdir=tdir,
+                prefix="today",
+                manifest_timeout=20,
+                shard_timeout=30,
+                total_budget_seconds=TODAY_TOTAL_DEADLINE_SECONDS,
+            )
+            for today_path in today_paths:
+                process_file(today_path, force_priority=True)
         except Exception as exc:  # noqa: BLE001
             print(f"  [info] phishing-links-NEW-today skipped: {exc}")
 
-        # 2. Master active links (65+ MB streamed cleanly on GitHub runner)
+        # 2. Master active links (sharded via manifest.txt, streamed cleanly on GitHub runner)
         try:
-            active_path = download_to_file(PHISHING_DB_ACTIVE, tdir / "active.txt", timeout=180)
-            process_file(active_path, force_priority=False)
+            active_paths, active_source_url = download_phishing_shards(
+                manifest_url=PHISHING_DB_ACTIVE_MANIFEST,
+                shard_base_url=PHISHING_DB_ACTIVE_DIR,
+                legacy_url=PHISHING_DB_ACTIVE,
+                tdir=tdir,
+                prefix="active",
+                manifest_timeout=30,
+                shard_timeout=180,
+                total_budget_seconds=ACTIVE_TOTAL_DEADLINE_SECONDS,
+            )
+            for active_path in active_paths:
+                process_file(active_path, force_priority=False)
         except Exception as exc:  # noqa: BLE001
             print(f"  [warn] Phishing.Database ACTIVE failed: {exc}")
             return
@@ -215,7 +364,7 @@ def sync_phishing_db(assets: dict[str, dict[str, Any]]) -> None:
             assets,
             filename="phishing-domains-tier-a.txt.gz",
             path=dom_path,
-            source_url=PHISHING_DB_ACTIVE,
+            source_url=active_source_url,
             license_tier="clearly-licensed",
             record_count=len(final_domains),
             category="phishing",
@@ -228,7 +377,7 @@ def sync_phishing_db(assets: dict[str, dict[str, Any]]) -> None:
             assets,
             filename="phishing-urls-tier-b.txt.gz",
             path=url_path,
-            source_url=PHISHING_DB_ACTIVE,
+            source_url=active_source_url,
             license_tier="clearly-licensed",
             record_count=len(final_urls),
             category="phishing",

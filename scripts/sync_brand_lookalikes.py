@@ -37,6 +37,11 @@ from common import (
 
 CRT_SH_URL = "https://crt.sh/"
 CTLOGS_DEV_URL = "https://ctlogs.dev/search"
+CTLOGS_ROW_CAP_HINT = 90  # ctlogs.dev caps responses at ~100 rows; supplement with crt.sh when near cap or 0 matches
+CRTSH_SUPPLEMENT_MAX_FAILURES = 2
+CRTSH_SUPPLEMENT_MIN_BUDGET_SECONDS = 15.0
+CRTSH_SUPPLEMENT_MAX_SECONDS = 30.0
+CRTSH_SUPPLEMENT_TOTAL_CAP_SECONDS = 180.0
 ASSET_FILENAME = "thai-brand-lookalikes.json.gz"
 MAX_ENTRIES = 5000
 MAX_CRT_RESPONSE_BYTES = 25 * 1024 * 1024
@@ -470,6 +475,7 @@ def fetch_ct_token(
     retries: int = 3,
     deadline: float | None = None,
     primary_state: dict[str, int] | None = None,
+    source_out: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Query ctlogs.dev first (short per-token deadline + 2-strike bypass) and fall back to crt.sh on failure."""
     skip_primary = primary_state is not None and primary_state.get("consecutive_failures", 0) >= 2
@@ -483,6 +489,8 @@ def fetch_ct_token(
             rows = fetch_ctlogs_token(token, timeout=primary_timeout, retries=primary_retries, deadline=primary_deadline)
             if primary_state is not None:
                 primary_state["consecutive_failures"] = 0
+            if source_out is not None:
+                source_out["source"] = "ctlogs"
             return rows
         except Exception as primary_exc:  # noqa: BLE001
             if primary_state is not None:
@@ -500,7 +508,10 @@ def fetch_ct_token(
                 ),
                 file=sys.stderr,
             )
-    return fetch_crtsh_token(token, timeout=timeout, retries=retries, deadline=deadline)
+    rows = fetch_crtsh_token(token, timeout=timeout, retries=retries, deadline=deadline)
+    if source_out is not None:
+        source_out["source"] = "crtsh"
+    return rows
 
 
 def default_dns_resolver(domain: str) -> bool | None:
@@ -569,6 +580,12 @@ def collect_brand_lookalikes(
     aborted = False
     budget_exhausted = False
     primary_state: dict[str, int] = {"consecutive_failures": 0}
+    crtsh_supplement_state: dict[str, int] = {"consecutive_failures": 0}
+    supplement_queue: list[tuple[str, str]] = []
+    supplement_attempted = 0
+    supplement_ok = 0
+    supplement_failed = 0
+    supplement_domains_added = 0
 
     brand_keys = list(THAI_BRANDS.keys())
     brand_rank = {bk: idx for idx, bk in enumerate(brand_keys)}
@@ -577,11 +594,61 @@ def collect_brand_lookalikes(
     primary_queue = full_schedule[: len(brand_keys)]
     tail_queue = full_schedule[len(brand_keys) :]
 
-    def _process_token(brand_key: str, token: str) -> None:
-        nonlocal tokens_total, tokens_ok, tokens_failed, tokens_skipped_budget, consecutive_failures, aborted, budget_exhausted
+    def _ingest_rows(brand_key: str, token: str, row_list: list[dict[str, Any]]) -> tuple[int, int]:
         spec = THAI_BRANDS[brand_key]
         brand_label: str = spec["label"]
         official_root: str = spec["roots"][0]
+        matched = 0
+        added = 0
+        for row in row_list:
+            if not isinstance(row, dict):
+                continue
+            # F12: Require a valid parseable certificate timestamp within lookback window
+            not_before = parse_ct_iso(row.get("not_before") or row.get("entry_timestamp"))
+            if not_before is None or not_before < cutoff:
+                continue
+
+            raw_names = str(row.get("name_value") or row.get("common_name") or "")
+            issuer = str(row.get("issuer_name") or "")[:160]
+            for candidate in raw_names.splitlines():
+                dom = normalize_domain(candidate)
+                if dom is None:
+                    continue
+                if not token_matches_domain(dom, token):
+                    continue
+
+                matched += 1
+                iso_nb = not_before.strftime("%Y-%m-%dT%H:%M:%SZ")
+                existing = found.get(dom)
+                existing_nb = (existing.get("not_before") or "") if existing is not None else ""
+                # Deterministic tie-break by fixed THAI_BRANDS order so brand attribution never depends on rotation slot
+                if (
+                    existing is None
+                    or existing_nb < iso_nb
+                    or (existing_nb == iso_nb and brand_rank[brand_key] < brand_rank.get(existing["brand"], 999))
+                ):
+                    if existing is None:
+                        added += 1
+                    entry: dict[str, Any] = {
+                        "domain": dom,
+                        "brand": brand_key,
+                        "brand_label": brand_label,
+                        "target_domain": official_root,
+                        "mutation_kind": classify_mutation(dom),
+                        "has_a": None,
+                        "has_mx": None,
+                        "has_fresh_tls": True,
+                        "not_before": iso_nb,
+                        "issuer": issuer,
+                    }
+                    unicode_dom = decode_idna_display(dom)
+                    if unicode_dom is not None:
+                        entry["unicode_domain"] = unicode_dom
+                    found[dom] = entry
+        return matched, added
+
+    def _process_token(brand_key: str, token: str) -> None:
+        nonlocal tokens_total, tokens_ok, tokens_failed, tokens_skipped_budget, consecutive_failures, aborted, budget_exhausted
 
         tokens_total += 1
         if aborted or time.monotonic() >= deadline:
@@ -598,12 +665,20 @@ def collect_brand_lookalikes(
             aborted = True
             return
 
+        source_out: dict[str, str] = {}
         try:
             if fetcher is fetch_ct_token:
                 rem = deadline - time.monotonic()
                 rem_timeout = max(5, min(35, int(rem)))
                 rem_retries = 1 if rem < 40.0 else (2 if rem < 80.0 else 3)
-                rows = fetch_ct_token(token, timeout=rem_timeout, retries=rem_retries, deadline=deadline, primary_state=primary_state)
+                rows = fetch_ct_token(
+                    token,
+                    timeout=rem_timeout,
+                    retries=rem_retries,
+                    deadline=deadline,
+                    primary_state=primary_state,
+                    source_out=source_out,
+                )
             elif fetcher is fetch_crtsh_token:
                 rem = deadline - time.monotonic()
                 rem_timeout = max(5, min(35, int(rem)))
@@ -633,48 +708,16 @@ def collect_brand_lookalikes(
                 time.sleep(min(cooldown, max(0.0, deadline - time.monotonic())))
             return
 
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            # F12: Require a valid parseable certificate timestamp within lookback window
-            not_before = parse_ct_iso(row.get("not_before") or row.get("entry_timestamp"))
-            if not_before is None or not_before < cutoff:
-                continue
+        matched_primary, _ = _ingest_rows(brand_key, token, rows)
 
-            raw_names = str(row.get("name_value") or row.get("common_name") or "")
-            issuer = str(row.get("issuer_name") or "")[:160]
-            for candidate in raw_names.splitlines():
-                dom = normalize_domain(candidate)
-                if dom is None:
-                    continue
-                if not token_matches_domain(dom, token):
-                    continue
-
-                iso_nb = not_before.strftime("%Y-%m-%dT%H:%M:%SZ")
-                existing = found.get(dom)
-                existing_nb = (existing.get("not_before") or "") if existing is not None else ""
-                # Deterministic tie-break by fixed THAI_BRANDS order so brand attribution never depends on rotation slot
-                if (
-                    existing is None
-                    or existing_nb < iso_nb
-                    or (existing_nb == iso_nb and brand_rank[brand_key] < brand_rank.get(existing["brand"], 999))
-                ):
-                    entry: dict[str, Any] = {
-                        "domain": dom,
-                        "brand": brand_key,
-                        "brand_label": brand_label,
-                        "target_domain": official_root,
-                        "mutation_kind": classify_mutation(dom),
-                        "has_a": None,
-                        "has_mx": None,
-                        "has_fresh_tls": True,
-                        "not_before": iso_nb,
-                        "issuer": issuer,
-                    }
-                    unicode_dom = decode_idna_display(dom)
-                    if unicode_dom is not None:
-                        entry["unicode_domain"] = unicode_dom
-                    found[dom] = entry
+        # Defer crt.sh supplementation to a bounded second pass AFTER all primary & tail tokens complete,
+        # so slow crt.sh responses can never starve primary/tail tokens or increment tokens_failed.
+        if (
+            fetcher is fetch_ct_token
+            and source_out.get("source") == "ctlogs"
+            and (matched_primary == 0 or len(rows) >= CTLOGS_ROW_CAP_HINT)
+        ):
+            supplement_queue.append((brand_key, token))
 
         if pause_seconds > 0 and time.monotonic() < deadline:
             time.sleep(min(pause_seconds, max(0.0, deadline - time.monotonic())))
@@ -698,6 +741,43 @@ def collect_brand_lookalikes(
 
     for bk, tok in tail_queue:
         _process_token(bk, tok)
+
+    # Second pass: bounded crt.sh supplementation for ctlogs.dev tokens that hit the row cap or yielded 0 matches.
+    if supplement_queue and not aborted:
+        sup_pass_budget = min(CRTSH_SUPPLEMENT_TOTAL_CAP_SECONDS, max(0.0, total_budget_seconds * 0.25))
+        sup_pass_deadline = min(deadline, time.monotonic() + sup_pass_budget)
+        for bk, tok in supplement_queue:
+            if crtsh_supplement_state["consecutive_failures"] >= CRTSH_SUPPLEMENT_MAX_FAILURES:
+                break
+            rem_sup = sup_pass_deadline - time.monotonic()
+            if rem_sup < CRTSH_SUPPLEMENT_MIN_BUDGET_SECONDS:
+                break
+            per_call_deadline = min(sup_pass_deadline, time.monotonic() + CRTSH_SUPPLEMENT_MAX_SECONDS)
+            per_call_timeout = max(5, min(25, int(per_call_deadline - time.monotonic())))
+            supplement_attempted += 1
+            try:
+                sup_rows = fetch_crtsh_token(tok, timeout=per_call_timeout, retries=1, deadline=per_call_deadline)
+                crtsh_supplement_state["consecutive_failures"] = 0
+                supplement_ok += 1
+                _, added = _ingest_rows(bk, tok, sup_rows)
+                supplement_domains_added += added
+            except Exception as sup_exc:  # noqa: BLE001
+                supplement_failed += 1
+                crtsh_supplement_state["consecutive_failures"] += 1
+                print(
+                    json.dumps(
+                        {
+                            "level": "warn",
+                            "event": "crtsh_supplement_failed",
+                            "brand": bk,
+                            "token": tok,
+                            "error": str(sup_exc)[:200],
+                        }
+                    ),
+                    file=sys.stderr,
+                )
+            if pause_seconds > 0 and time.monotonic() < sup_pass_deadline:
+                time.sleep(min(pause_seconds, max(0.0, sup_pass_deadline - time.monotonic())))
 
     for bk in brand_keys:
         if brand_had_ok_map[bk]:
@@ -739,6 +819,10 @@ def collect_brand_lookalikes(
         "skipped_tokens": skipped_tokens,
         "brands_ok": brands_ok,
         "brands_failed": brands_failed,
+        "supplement_attempted": supplement_attempted,
+        "supplement_ok": supplement_ok,
+        "supplement_failed": supplement_failed,
+        "supplement_domains_added": supplement_domains_added,
     }
     return ordered, stats
 

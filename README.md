@@ -38,7 +38,7 @@ echo "$EXPECTED  phishing-domains-tier-a.txt.gz" | sha256sum -c -
 
 | Schedule | Workflow | Assets | Tier |
 | --- | --- | --- | --- |
-| **Every 2 hours** | `sync-fast.yml` | `phishing-domains-tier-a.txt.gz`, `phishing-urls-tier-b.txt.gz`, `mhearsh-iocs.csv.gz`, `mhearsh-file-hashes.csv.gz`, `threatdefence-aad-{ip,domain,hash}.csv.gz` | `clearly-licensed` |
+| **Every 2 hours** | `sync-fast.yml` | `phishing-domains-tier-a.txt.gz`, `phishing-urls-tier-b.txt.gz`, `mhearsh-iocs.csv.gz`, `mhearsh-file-hashes.csv.gz` *(published when upstream has >= 5 non-empty lines incl. header)*, `threatdefence-aad-{ip,domain,hash}.csv.gz` | `clearly-licensed` |
 | **Every 6 hours** | `sync-vuln.yml` | `cisa-kev.json.gz`, `first-epss.csv.gz`, `nvd-cves-recent.json.gz` | `clearly-licensed` |
 | **Every 6 hours** | `sync-vuln.yml` | `thai-brand-lookalikes.json.gz` (watch-only CT brand lookalikes) | `community-feeds` |
 | **Daily (02:30 UTC)** | `sync-daily.yml` | `abuse-ch-ipblocklist.txt.gz`, `binarydefense.txt.gz`, `cps-cobaltstrike-ip.txt.gz`, `tor-exit.csv.gz`, `tor-relay.csv.gz` | `clearly-licensed` |
