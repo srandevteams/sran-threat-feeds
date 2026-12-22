@@ -1020,6 +1020,35 @@ class SyncBrandLookalikesTest(unittest.TestCase):
         self.assertEqual(stats_b["tokens_ok"], stats_b["tokens_total"])
         self.assertEqual(stats_b["supplement_failed"], sbl.CRTSH_SUPPLEMENT_MAX_FAILURES)
 
+        # Case D: real HTTPError(404) through download_to_file:
+        # - primary/fallback (not_found_ok=False) MUST still raise (fail-closed outage detection)
+        # - supplemental (not_found_ok=True) returns [] and does NOT consume the 2-strike breaker
+        import urllib.error
+        import common as cm
+
+        def fake_urlopen_404(req: object, **_kwargs: object) -> object:
+            raise urllib.error.HTTPError(getattr(req, "full_url", "https://crt.sh/"), 404, "Not Found", {}, None)
+
+        def fake_urlopen_502(req: object, **_kwargs: object) -> object:
+            raise urllib.error.HTTPError(getattr(req, "full_url", "https://crt.sh/"), 502, "Bad Gateway", {}, None)
+
+        with mock.patch.object(cm.urllib.request, "urlopen", side_effect=fake_urlopen_404):
+            with self.assertRaises(RuntimeError):
+                sbl.fetch_crtsh_token("scbeasy", retries=1, not_found_ok=False)
+            self.assertEqual(sbl.fetch_crtsh_token("scbeasy", retries=1, not_found_ok=True), [])
+
+        with mock.patch.object(cm.urllib.request, "urlopen", side_effect=fake_urlopen_502):
+            with self.assertRaises(RuntimeError):
+                sbl.fetch_crtsh_token("scbeasy", retries=1, not_found_ok=True)
+
+        # End-to-end supplemental pass: multiple 404s do NOT increment supplement_failed or trip 2-strike breaker
+        with mock.patch.object(sbl, "fetch_ctlogs_token", return_value=[]), mock.patch.object(
+            cm.urllib.request, "urlopen", side_effect=fake_urlopen_404
+        ):
+            _, stats_404 = sbl.collect_brand_lookalikes(dns_resolver=None, now=now, pause_seconds=0.0, total_budget_seconds=660.0)
+        self.assertEqual(stats_404["supplement_failed"], 0)
+        self.assertGreater(stats_404["supplement_ok"], sbl.CRTSH_SUPPLEMENT_MAX_FAILURES)
+
 
 if __name__ == "__main__":
     unittest.main()

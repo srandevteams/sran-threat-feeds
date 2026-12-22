@@ -378,20 +378,28 @@ def fetch_crtsh_token(
     timeout: int = 35,
     retries: int = 3,
     deadline: float | None = None,
+    not_found_ok: bool = False,
 ) -> list[dict[str, Any]]:
     qs = urllib.parse.urlencode({"q": f"%{token}%", "output": "json", "exclude": "expired", "deduplicate": "Y"})
     url = f"{CRT_SH_URL}?{qs}"
     with tempfile.TemporaryDirectory(prefix="sran-crt-") as td:
         out = Path(td) / "crt.json"
-        download_to_file(
-            url,
-            out,
-            timeout=timeout,
-            retries=retries,
-            headers={"Accept": "application/json"},
-            deadline=deadline,
-            max_bytes=MAX_CRT_RESPONSE_BYTES,
-        )
+        try:
+            download_to_file(
+                url,
+                out,
+                timeout=timeout,
+                retries=retries,
+                headers={"Accept": "application/json"},
+                deadline=deadline,
+                max_bytes=MAX_CRT_RESPONSE_BYTES,
+            )
+        except RuntimeError as exc:
+            # Only the supplemental pass tolerates crt.sh HTTP 404 ("0 matching certs");
+            # primary/fallback paths remain strictly fail-closed so endpoint outages cannot mask brands_failed.
+            if not_found_ok and ("HTTP Error 404" in str(exc) or "HTTP 404" in str(exc)):
+                return []
+            raise
         if out.stat().st_size > MAX_CRT_RESPONSE_BYTES:
             raise ValueError(f"crt.sh payload exceeded {MAX_CRT_RESPONSE_BYTES} bytes")
         raw = out.read_text(encoding="utf-8", errors="replace").strip()
@@ -756,7 +764,13 @@ def collect_brand_lookalikes(
             per_call_timeout = max(5, min(25, int(per_call_deadline - time.monotonic())))
             supplement_attempted += 1
             try:
-                sup_rows = fetch_crtsh_token(tok, timeout=per_call_timeout, retries=1, deadline=per_call_deadline)
+                sup_rows = fetch_crtsh_token(
+                    tok,
+                    timeout=per_call_timeout,
+                    retries=1,
+                    deadline=per_call_deadline,
+                    not_found_ok=True,
+                )
                 crtsh_supplement_state["consecutive_failures"] = 0
                 supplement_ok += 1
                 _, added = _ingest_rows(bk, tok, sup_rows)
